@@ -37,7 +37,7 @@ For Codex, clone into `~/.agents/skills/agent-copy-sort` instead.
 **The problem.** Coding agents give every task its own copy of your project
 so parallel work does not collide: a git worktree under `.claude/worktrees/`,
 `~/.codex/worktrees/` or `~/.cursor/worktrees/`, or a full clone in a temp
-folder. Nothing cleans them up. After a few weeks you can have dozens of
+folder. They pile up: after a few weeks you can have dozens of
 copies, each with its own `node_modules` or virtual environment, and the disk
 fills.
 
