@@ -67,8 +67,13 @@ fetching. Partial clones and repositories that borrow objects from another
 Off by default: every ignored file blocks removal. With `--allow-caches` on
 both `scan` and `remove`, ignored folders on this exact list stop blocking:
 `__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`, `.next`,
-`node_modules`, `.venv` or `venv` (only when it holds `pyvenv.cfg`), and any
-folder holding a valid `CACHEDIR.TAG`. Only ignored paths entirely inside such
+`node_modules`, `.venv` or `venv` (only when it holds `pyvenv.cfg`), any
+folder holding a valid `CACHEDIR.TAG`, and any folder name the user lists in
+the settings file (below). A link with one of those names that points at a
+folder also stops blocking: removal deletes only the link, never what it
+points at (for example `node_modules` linked from the main project). So do
+three files tools write on their own, when ignored and plain files: `.DS_Store`,
+`next-env.d.ts` and `*.tsbuildinfo`. Only ignored paths entirely inside such
 a folder are exempt. A cache folder still blocks if it holds a tracked file
 (compared ignoring letter case), a `.env`/`.env.*` file or a database or key
 file (`*.db`, `*.sqlite`, `*.sqlite3`, `*.pem`, `*.key`, `*.p12`), whether as
@@ -78,17 +83,41 @@ install under `.venv/src`, a package cloned into `node_modules`, a bare
 repository), a mount point (another disk or folder mounted inside it), a file
 that cannot be read, or a folder that cannot be listed. One tool-defined
 exception: a virtual environment's `bin/python*` links, and only when they
-point at an executable file. Any other ignored file, at the top level or
+point at an executable file. Two more for files: mypy's own `cache.db`
+directly in a version folder of `.mypy_cache` (an SQLite file holding only
+mypy's cache table), and, in a virtual
+environment, a file inside `site-packages` that an installed package's
+`RECORD` lists with the same SHA-256 (a certificate bundle such as certifi's
+`cacert.pem`). A changed or unlisted file still blocks. Any other ignored file, at the top level or
 elsewhere, still blocks. The page and plan record that the flag was used and
 list every cache folder treated as rebuildable, with its path and size.
 `remove --allow-caches` refuses a plan scanned without it (scan again). Those
 caches are deleted along with the copy. Ask the user before using it.
 
+**Your own throwaway folders.** A project can have its own rebuildable
+folders (an AI answer cache, `output/`, `dist/`). The user can list folder
+names in `~/.config/agent-copy-sort/settings.json` (or under
+`$XDG_CONFIG_HOME`):
+
+```json
+{"cache_folders": [".ai_cache", "dist"]}
+```
+
+A listed name counts only with `--allow-caches`, and the same rules apply
+inside it (no `.env`, keys, databases, git repositories, tracked files and so
+on). The file must belong to the user and be writable by no one else, or the
+scan refuses. `remove` reads the file again and refuses if the list changed
+after the scan. Never add a name to it without the user's yes: a listed folder
+is deleted with its copy.
+
 ## 2. Read the four groups
 
 - **In use right now**: a program has its working folder or an open file
   inside it, or its open chat was active in the last day with unsaved files or
-  an open pull request. Leave alone. (Only this user's programs are seen, and
+  an open pull request. Chats are read from Claude Code, the Claude desktop
+  app, Codex and Cursor. A Cursor chat record names no working folder, so its
+  folders are the workspace it was opened on (Cursor names the record after
+  that folder's path) and every Cursor worktree its messages name. Leave alone. (Only this user's programs are seen, and
   a program that touches a copy only briefly can be missed. On Linux, if some
   of the user's own programs cannot be read, nothing can be finished; the
   warning names them, and only the user can say a named program is not
@@ -114,6 +143,15 @@ caches are deleted along with the copy. Ask the user before using it.
   only warns about the rest).
 - **Finished**: nothing local-only found and its work is on a remote. That
   remote evidence is the local cache; removal checks the live remote again.
+  "On a remote" means one of three things for each commit: it is on a
+  remote branch or tag; it is the head of a pull request, or inside one
+  (GitHub keeps every pull request's head as `refs/pull/<n>/head`, so a
+  detached copy whose branch was deleted after merging still counts); or
+  every file in it is, byte for byte, in the remote's history, as with an
+  earlier draft or a commit rebased or squashed before it merged. In that
+  last case only the commit's message is lost, and the page says so. A
+  submodule entry is never proven this way, and more than 300 such commits
+  in one copy are not checked file by file.
 
 ## 3. Review every "your call" item yourself
 
@@ -184,7 +222,8 @@ active, nothing local-only may have appeared, and the live remote
 (`git ls-remote`, read-only) must still advertise its HEAD, every commit its
 own reflog and refs keep (unless a local branch or tag keeps it), and every
 annotated tag. A merged pull request's head counts only through GitHub's own
-`refs/pull/<n>/head`. After that slow check everything is checked once more,
+`refs/pull/<n>/head`. A commit that is not advertised counts only when every
+file in it is in the history of what the remote advertises at that moment. After that slow check everything is checked once more,
 right before the deletion; any change refuses it.
 
 How each copy goes:
