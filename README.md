@@ -318,11 +318,10 @@ removing one may free less than its listed size.
 **A copy's pull request was squash-merged. Why is it not "finished"?**
 A squash merge puts the work on the main branch as one new commit, so the
 copy's own commits are not on the remote by name. They still count as saved
-when the pull request's head covers them (GitHub keeps it), or when every file
-in them is, byte for byte, somewhere in the remote's history. A commit with a
-file version that never reached the remote, such as an early draft of a
-status file, keeps the copy in "your call", because that version exists
-nowhere else.
+when the pull request's head covers them (GitHub keeps it), or when the
+commit's exact snapshot of files and folders is in the remote's history. An
+earlier draft that differs from what landed, even by one file, keeps the copy
+in "your call", because that version exists nowhere else.
 
 **What is `history.json`?**
 A small private file in the state folder with the time, the disk's free and

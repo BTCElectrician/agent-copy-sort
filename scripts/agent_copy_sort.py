@@ -138,6 +138,10 @@ def _safe_env():
     # Never fetch missing objects from a promisor remote while inspecting
     # (git 2.45+; older git ignores it, and partial clones are refused anyway).
     env['GIT_NO_LAZY_FETCH'] = '1'
+    # Replacement refs (git replace) and grafts make local objects stand in for others, so a
+    # commit the remote advertises could appear to contain local-only history. Every traversal
+    # here reads the real objects; a repository that has replacements is not inspected.
+    env['GIT_NO_REPLACE_OBJECTS'] = '1'
     return env
 
 
@@ -932,7 +936,11 @@ def load_owners(cfg):
             for sd in _enumerate_dirs(d, 1, 'subagents', probs, 'Cursor chats'):
                 files += _enumerate(sd, 0, is_jsonl, probs, 'Cursor chats')
         cfg.store('Cursor chats', cproj, 'searched', f'{len(files)} chat record(s)')
-        wt_re = re.compile(re.escape(str(cfg.cursor_home / 'worktrees').encode()) + rb'/([^/"\\\s\'`]+)/([^/"\\\s\'`]+)')
+        seg = rb'[^/"\\\s\'`<>]+'
+        # Agent copies a chat names anywhere in its text, cut back to the copy's own folder.
+        copy_re = re.compile(rb'(?:' + re.escape(str(cfg.cursor_home / 'worktrees').encode()) + rb'/' + seg + rb'(?:/' + seg
+                             + rb')?|' + re.escape(str(cfg.codex_home / 'worktrees').encode()) + rb'/' + seg + rb'(?:/' + seg
+                             + rb')?|/' + seg + rb'(?:/' + seg + rb')*?/\.claude/worktrees/' + seg + rb')')
         workspaces = {}
         for f in sorted(set(files)):
             if cfg.budget.expired():
@@ -946,14 +954,15 @@ def load_owners(cfg):
                 if slug not in workspaces:
                     workspaces[slug] = cursor_workspace(slug, cfg.budget)
                 folders = list(workspaces[slug])
-                for m in wt_re.finditer(data):
-                    folders.append(os.path.join(str(cfg.cursor_home / 'worktrees'),
-                                                m.group(1).decode('utf-8', 'replace'),
-                                                m.group(2).decode('utf-8', 'replace')))
-                if not folders:
+                for m in copy_re.finditer(data):
+                    folders.append(m.group(0).decode('utf-8', 'surrogateescape'))
+                if not workspaces[slug]:
                     nofolder['Cursor chat'] = nofolder.get('Cursor chat', 0) + 1
-                    continue
                 title = '' if 'subagents' in Path(f).parts else _cursor_title(data)
+                # The workspace name itself also matches any copy whose path gives the same name
+                # (inspect_one), so a folder the search above could not find is still covered.
+                owners.append({'tool': 'Cursor', 'cwd': '', 'slug': slug, 'title': title, 'archived': False,
+                               'last': st.st_mtime, 'id': Path(f).stem})
                 for cwd in dict.fromkeys(real(x) for x in folders):
                     owners.append({'tool': 'Cursor', 'cwd': cwd, 'title': title, 'archived': False,
                                    'last': st.st_mtime, 'id': Path(f).stem})
@@ -963,7 +972,9 @@ def load_owners(cfg):
         cfg.store('Cursor chats', cproj, 'absent')
     # A record with no working folder cannot be matched to any copy. It is ignored, and said so.
     for what, n in sorted(nofolder.items()):
-        note = f'{n} {what} record(s) name no working folder and were ignored.'
+        note = (f'{n} {what} record(s) name no working folder and were ignored.' if what != 'Cursor chat' else
+                f'{n} Cursor chat record(s) are named after a folder that was not found; they still protect '
+                'any copy whose path gives the same name.')
         if note not in cfg.warnings:
             cfg.warnings.append(note)
     return owners
@@ -1395,10 +1406,10 @@ def commits_not_reachable(path, tips, exclude_args=(), exclude_shas=()):
     return out if all(SHA_RE.match(s) for s in out) else None
 
 
-# A commit kept only in this copy still loses nothing when every file in it is, byte for
-# byte, in the remote's history: an earlier draft of work that later landed, a commit
-# rebased or squashed before it merged. Only its commit message would be lost. More
-# commits than this are not checked file by file; they stay unsaved.
+# A commit kept only in this copy still loses none of its files when its exact snapshot (the
+# root tree: every name, permission, link and folder) is in the remote's history: an amend
+# that only reworded the message, a rebase or squash that produced the same tree. Its message,
+# author, date and parent links would be lost. More commits than this are not checked.
 CONTENT_CHECK_MAX = 300
 _OBJECTS_SEEN = {}
 
@@ -1424,28 +1435,24 @@ def objects_reachable(path, include_args=(), include_shas=(), key=None):
 
 
 def unproven_by_content(path, commits, objects):
-    """The commits that are not fully present by content in `objects`; None when git failed.
+    """The commits whose exact root tree is not in `objects`; None when git failed.
 
-    A commit is present by content when every file in its tree (every blob, at any path) is
-    in `objects`. A submodule entry or anything else that is not a file is never proven."""
+    The whole tree object must be there, so a rename, a permission change, a deletion or a new
+    combination of existing files is never proven by the files alone."""
     if objects is None:
         return None
     if len(commits) > CONTENT_CHECK_MAX:
         return list(commits)
+    if not commits:
+        return []
+    trees = object_types(path, [c + '^{tree}' for c in commits])
+    if trees is None:
+        return None
     left = []
     for c in commits:
-        if BUDGET.expired():
-            return None
-        r = git(path, 'ls-tree', '-r', '-z', '--full-tree', c, timeout=60)
-        if not r.ok or git_complaint(r):
-            return None
-        for e in r.out.split('\0'):
-            if not e:
-                continue
-            meta = e.partition('\t')[0].split()
-            if len(meta) != 3 or meta[1] != 'blob' or meta[2] not in objects:
-                left.append(c)
-                break
+        got = trees.get(c + '^{tree}')
+        if not got or got[1] != 'tree' or got[0] not in objects:
+            left.append(c)
     return left
 
 
@@ -1454,7 +1461,7 @@ def settle_history(row):
 
     Two kinds of proof are added to the comparison with the remote-tracking branches: a
     pull request's head commit (GitHub keeps it as refs/pull/<n>/head), and commits whose
-    every file is already in that history (see CONTENT_CHECK_MAX). The live check before
+    exact tree is already in that history (see CONTENT_CHECK_MAX). The live check before
     removal proves the same two things again against what the remote advertises then."""
     f = row['git']
     if not f.get('ok') or f.get('unsupported') or not f.get('head'):
@@ -1605,7 +1612,26 @@ def _cache_file(path, entry, has_tracked):
         return None
     if not stat.S_ISREG(st.st_mode) or not _can_read(full):
         return None
+    if os.path.basename(entry) == 'next-env.d.ts' and not _generated_next_env(full, st.st_size):
+        return None
     return os.path.basename(entry) if not entry.endswith('.tsbuildinfo') else '*.tsbuildinfo', st.st_size
+
+
+NEXT_ENV_LINE_RE = re.compile(r'^\s*(///\s*<reference\s+(types|path)="[^"]*"\s*/>'
+                              r'|import\s+["\']\./\.next/[^"\']*["\'];?|//.*)?\s*$')
+
+
+def _generated_next_env(full, size):
+    """True when next-env.d.ts holds only what Next.js writes: reference lines, an import from
+    .next/, comments and blank lines. Anything a person added keeps it."""
+    if size > 4096:
+        return False
+    try:
+        with open(full, encoding='utf-8') as fh:
+            lines = fh.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return all(NEXT_ENV_LINE_RE.match(ln) for ln in lines)
 
 
 def _raise(err):
@@ -1624,14 +1650,14 @@ def parse_mountinfo(text):
 
 def linux_mount_points():
     """Every mount point on Linux, where a bind mount can sit on the same disk as its parent
-    and so cannot be told apart by comparing disks. Empty elsewhere and when it cannot be read."""
+    and so cannot be told apart by comparing disks. Empty elsewhere; None when it cannot be read."""
     if not sys.platform.startswith('linux'):
         return set()
     try:
         with open('/proc/self/mountinfo', errors='surrogateescape') as fh:
             return {real(m) for m in parse_mountinfo(fh.read())}
     except OSError:
-        return set()
+        return None
 
 
 def _can_read(path):
@@ -1660,6 +1686,17 @@ def _check_cache(path, root, kind, tracked, budget):
     top = real(path)
     base = os.path.join(path, root)
     mounts = linux_mount_points()
+    if mounts is None:
+        res['why'] = 'the list of mounted disks could not be read'
+        return res
+    # The cache folder itself, and every folder between the copy and it, must not be a mount
+    # point: deleting the copy would delete through it, into another disk or folder.
+    parts = root.split('/')
+    for i in range(1, len(parts) + 1):
+        p = os.path.join(path, *parts[:i])
+        if os.path.ismount(p) or real(p) in mounts:
+            res['why'] = f"{'/'.join(parts[:i])} is a mount point (another disk or folder is mounted there)"
+            return res
     try:
         for dirpath, dnames, fnames in os.walk(base, followlinks=False, onerror=_raise):
             if budget.expired():
@@ -1764,6 +1801,7 @@ _RECORDS_SEEN = {}
 
 
 def _packaged_file(base, full):
+    """A file an installed package shipped, unchanged, from a package index: see below."""
     parts = os.path.relpath(full, base).split(os.sep)
     if len(parts) < 4 or parts[0] != 'lib' or not re.match(r'^python\d', parts[1]) or parts[2] != 'site-packages':
         return False
@@ -1779,12 +1817,19 @@ def _packaged_file(base, full):
                 with open(os.path.join(info, 'RECORD'), newline='', encoding='utf-8') as fh:
                     for row in csv.reader(fh):
                         if len(row) >= 2 and row[1].startswith('sha256='):
-                            records[row[0]] = row[1][len('sha256='):]
+                            records[row[0]] = (row[1][len('sha256='):], info)
             except (OSError, csv.Error, UnicodeDecodeError):
                 continue
         _RECORDS_SEEN[site] = records
-    want = _RECORDS_SEEN[site].get('/'.join(parts[3:]))
-    if not want:
+    got = _RECORDS_SEEN[site].get('/'.join(parts[3:]))
+    if not got:
+        return False
+    want, info = got
+    # Matching the record proves the file is unchanged, not that another copy exists. A package an
+    # installer (INSTALLER) took from a package index has none of PEP 610's direct_url.json, which
+    # installers write for a local folder, a file, a URL or a VCS checkout; only those from an
+    # index can be downloaded again.
+    if not os.path.isfile(os.path.join(info, 'INSTALLER')) or os.path.lexists(os.path.join(info, 'direct_url.json')):
         return False
     h = hashlib.sha256()
     try:
@@ -1871,6 +1916,13 @@ def git_facts(path, cfg):
     if alts and not f['worktree']:
         unsupported.append('its git objects are borrowed from another repository (alternates: '
                            + ', '.join(alts[:2]) + ')')
+    if any(k == 'extensions.refstorage' and v.strip().lower() != 'files' for _s, k, v in cfg_items) \
+            or os.path.isdir(os.path.join(common, 'reftable')):
+        unsupported.append('it keeps its branches and history log in the reftable format, which this tool cannot read')
+    rr = git(path, 'for-each-ref', '--count=1', '--format=%(refname)', 'refs/replace/')
+    if not rr.ok or git_complaint(rr) or rr.out.strip() or os.path.lexists(os.path.join(common, 'info', 'grafts')):
+        unsupported.append('it has replacement refs or grafts (git replace), which change what its history '
+                           'appears to contain')
     f['unsupported'] = unsupported
     if unsupported:
         f['remotes'] = {}
@@ -1946,6 +1998,17 @@ def git_facts(path, cfg):
                 return sorted(set(files))
             ign, f['caches'] = split_caches(path, ign, tracked_names, cfg.budget, expand, cfg.cache_folders)
         f['ignored'], f['ignored_sample'] = (len(ign), ign[:6]) if ign is not None else (None, [])
+    # A clean filter decides what git status compares, so a filter from the user's own or the
+    # system's git settings (repository-local ones stop inspection above) can make an edited
+    # file look unchanged. Any such filter that a tracked file here uses is reported.
+    defined = {k[len('filter.'):k.rindex('.')] for _s, k, _v in cfg_items if RISK_INSPECT.match(k)}
+    f['risk_filters'] = []
+    if defined and not f['risk_inspect']:
+        used = _filters_used(path)
+        if used is None:
+            unknown.append('file filters')
+        else:
+            f['risk_filters'] = sorted(used & defined)
     f['submodules'] = os.path.exists(os.path.join(path, '.gitmodules')) or bool(f.get('gitlinks'))
     r = git(path, 'ls-files', '-z', '--', ':(attr:filter=lfs)', timeout=60)
     f['lfs'] = bool(r.out.strip('\0')) if r.ok else None
@@ -2065,6 +2128,23 @@ def git_facts(path, cfg):
     if cfg.budget.expired():
         unknown.append('time limit')
     return f
+
+
+def _filters_used(path):
+    """Names of the filter drivers that tracked files here use (the `filter` attribute); None when
+    git failed."""
+    r = git(path, 'ls-files', '-z', timeout=90)
+    if not r.ok or git_complaint(r):
+        return None
+    names = [x for x in r.out.split('\0') if x]
+    if not names:
+        return set()
+    r = git(path, 'check-attr', '--stdin', '-z', 'filter', input_text='\0'.join(names) + '\0', timeout=90)
+    if not r.ok or git_complaint(r):
+        return None
+    parts = r.out.split('\0')
+    return {parts[i + 2] for i in range(0, len(parts) - 2, 3)
+            if parts[i + 1] == 'filter' and parts[i + 2] not in ('unspecified', 'unset', 'set', '')}
 
 
 def _private_pseudorefs(path, gitdir, unknown):
@@ -2268,6 +2348,10 @@ def blockers_for(row, cfg):
                                    'would be lost; finish or abort it first.'))
     if row.get('contains'):
         out.append(_b('contains', f"It contains another repository or copy: {row['contains'][0]}."))
+    if f.get('risk_filters'):
+        out.append(_b('helpers', 'Tracked files here go through a filter program from your git settings ('
+                      + ', '.join(f['risk_filters']) + '), which decides what git status sees as unchanged, so '
+                      'an edit could be hidden.'))
     if f.get('risk_inspect'):
         out.append(_b('helpers', 'Its own git settings define external filter programs ('
                       + ', '.join(f['risk_inspect']) + '); it was not inspected so they would not run.'))
@@ -2375,9 +2459,9 @@ def classify(row, cfg):
     else:
         why = 'Work is saved on a remote branch.'
     if f.get('saved_by_content'):
-        why += (f" {f['saved_by_content']} commit(s) kept only here have every file already on the remote"
-                ' (an earlier draft, or a commit rebased or squashed before it merged); only their commit'
-                ' messages would be lost.')
+        why += (f" {f['saved_by_content']} commit(s) kept only here have their exact files and folders already"
+                ' on the remote (for example an amend that only changed the message); their messages, authors'
+                ' and dates would be lost.')
     return 'done', why + ' Nothing local-only found.' + cache_note(f) + \
         ' (Remote evidence is cached; it is checked live again before removal.)'
 
@@ -2417,7 +2501,9 @@ def inspect_one(path, kind, cfg, owners, procev, others=(), with_size=True):
     row['identity'] = identity(path)
     row['git'] = git_facts(path, cfg)
     row['project'] = row['git'].get('repo') or Path(path).parent.name
-    row['owners'] = [dict(o) for o in owners if inside(o['cwd'], path)]
+    slug = _slug(path)
+    row['owners'] = [dict(o) for o in owners
+                     if (o['cwd'] and inside(o['cwd'], path)) or (o.get('slug') and o['slug'] == slug)]
     row['processes'] = procev.inside(path)
     own = {path, row['git'].get('common'), row['git'].get('gitdir')}
     row['contains'] = sorted(o for o in others if o not in own and inside(o, path))
@@ -2557,8 +2643,8 @@ def live_remote_check(row, copy_paths):
     if not ok:
         return False, 'could not compare with the remote'
     head = [f['head']] if f.get('head') else []
-    # A commit not on the remote still counts when every file in it is in what the remote
-    # advertises right now (see CONTENT_CHECK_MAX); its commit message is all that is lost.
+    # A commit not on the remote still counts when its exact tree is in what the remote
+    # advertises right now (see CONTENT_CHECK_MAX).
     if f.get('worktree'):
         # HEAD itself must be on the remote; the rest of its private history may
         # instead sit on a local branch or tag, which stays after removal.
@@ -3492,7 +3578,7 @@ def do_scan(cfg):
         cfg.warnings.append('GitHub CLI (gh) not available; pull requests were not checked.')
     for p in cfg.owner_problems:
         cfg.warnings.append(p)
-    owner_cwds = sorted({o['cwd'] for o in owners})
+    owner_cwds = sorted({o['cwd'] for o in owners if o['cwd']})
     found, leftovers, commons = discover(cfg, owner_cwds)
     rows = inspect_copies(found, cfg, owners, procev, commons)
     return {
@@ -3536,7 +3622,7 @@ def machine_inventory(cfg, plan):
     another copy. Returns (copy paths, common git folders), or None when the search did not
     finish."""
     owners = load_owners(cfg)
-    found, _leftovers, commons = discover(cfg, sorted({o['cwd'] for o in owners}))
+    found, _leftovers, commons = discover(cfg, sorted({o['cwd'] for o in owners if o['cwd']}))
     if cfg.discovery_incomplete:
         return None
     plan_commons = plan.get('commons') if isinstance(plan.get('commons'), list) else []
@@ -3663,7 +3749,8 @@ FINGERPRINT_KEYS = ('head', 'branch', 'changed', 'changed_sample', 'ignored', 'i
                     'hidden_sample', 'unpushed', 'unpushed_proven', 'locked', 'in_progress', 'private_tips',
                     'remote_tips', 'private_objects',
                     'tag_objects', 'private_unpublished', 'dependents', 'unknown', 'unsupported', 'alternates',
-                    'lfs', 'submodules', 'risk_inspect', 'risk_remote', 'gitdir', 'common', 'foreign_gitdir')
+                    'lfs', 'submodules', 'risk_inspect', 'risk_filters', 'risk_remote', 'gitdir', 'common',
+                    'foreign_gitdir')
 
 
 def fingerprint(f):

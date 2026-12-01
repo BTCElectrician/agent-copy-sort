@@ -2014,7 +2014,7 @@ class MergedWorkTest(Base):
         self.age(wt)
         row = self.scan()['draft']
         self.assertEqual(row['group'], 'done', row['why'])
-        self.assertIn('only their commit messages would be lost', row['why'])
+        self.assertIn('their messages, authors and dates would be lost', row['why'])
         res = self.remove(row['id'])
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertFalse(wt.exists())
@@ -2343,7 +2343,8 @@ class CacheSettingsTest(Base):
         self.assertEqual(row['group'], 'decide', row['why'])
 
     def test_tool_written_files_are_caches(self):
-        self.filled('tw', {'.DS_Store': 'x', 'app/next-env.d.ts': 'x', 'tsconfig.tsbuildinfo': '{}'})
+        self.filled('tw', {'.DS_Store': 'x', 'app/next-env.d.ts': '/// <reference types="next" />\n',
+                           'tsconfig.tsbuildinfo': '{}'})
         self.assertEqual(self.scan()['tw']['group'], 'decide')
         time.sleep(1.1)
         row = self.scan('--allow-caches')['tw']
@@ -2380,6 +2381,7 @@ class ToolOwnedFilesTest(Base):
         digest = b64.urlsafe_b64encode(hl.sha256(data).digest()).rstrip(b'=').decode()
         rows = [f'{rel},sha256={digest},{len(data)}'] if record else []
         (info / 'RECORD').write_text('\n'.join(rows + ['certifi-2026.1.dist-info/RECORD,,']) + '\n')
+        (info / 'INSTALLER').write_text('pip\n')
         if tamper:
             (site / rel).write_bytes(data + b'changed')
         self.age(wt)
@@ -2433,6 +2435,184 @@ class ToolOwnedFilesTest(Base):
         self.age(wt)
         row = self.scan('--allow-caches')['m2']
         self.assertEqual(row['group'], 'decide', row['why'])
+
+
+class FifthReviewTest(Base):
+    """The fifth outside review (2026-12-01), one test per finding."""
+
+    def gone_from_main(self, wt, name):
+        git(wt, 'checkout', '--detach', 'main')
+        git(self.repo, 'branch', '-D', name)
+        self.age(wt)
+
+    # 1. A mount at the cache root itself.
+    def test_f1_mount_at_the_cache_root_blocks(self):
+        wt = self.worktree('f1', age=False)
+        (wt / 'node_modules').mkdir()
+        (wt / 'node_modules' / 'i.js').write_text('x')
+        base = str(wt / 'node_modules')
+        with mock.patch.object(acs, 'linux_mount_points', return_value={acs.real(base)}):
+            res = acs._check_cache(str(wt), 'node_modules', 'node_modules', False, acs.Budget(60))
+        self.assertFalse(res['ok'], res)
+        self.assertIn('mount', res['why'])
+        with mock.patch.object(acs.os.path, 'ismount', side_effect=lambda p: os.path.realpath(p) == acs.real(base)):
+            res = acs._check_cache(str(wt), 'node_modules', 'node_modules', False, acs.Budget(60))
+        self.assertFalse(res['ok'], res)
+
+    def test_f1_mount_between_the_copy_and_the_cache_blocks(self):
+        wt = self.worktree('f1b', age=False)
+        (wt / 'pkg' / '__pycache__').mkdir(parents=True)
+        (wt / 'pkg' / '__pycache__' / 'm.pyc').write_text('x')
+        mid = acs.real(str(wt / 'pkg'))
+        with mock.patch.object(acs, 'linux_mount_points', return_value={mid}):
+            res = acs._check_cache(str(wt), 'pkg/__pycache__', '__pycache__', False, acs.Budget(60))
+        self.assertFalse(res['ok'], res)
+
+    # 2. A commit whose blobs all exist remotely but whose tree does not.
+    def test_f2_rename_only_commit_is_not_saved(self):
+        wt = self.worktree('f2', age=False)
+        git(wt, 'mv', 'a.txt', 'deployment-enabled.txt')
+        git(wt, 'commit', '-m', 'activate')
+        self.gone_from_main(wt, 'f2')
+        row = self.scan()['f2']
+        self.assertEqual(row['group'], 'decide', row['why'])
+        self.assertIn('private-history', self.codes(row))
+
+    def test_f2_mode_only_commit_is_not_saved(self):
+        wt = self.worktree('f2m', age=False)
+        os.chmod(wt / 'a.txt', 0o755)
+        git(wt, 'update-index', '--chmod=+x', 'a.txt')
+        git(wt, 'commit', '-m', 'make it executable')
+        self.gone_from_main(wt, 'f2m')
+        row = self.scan()['f2m']
+        self.assertEqual(row['group'], 'decide', row['why'])
+
+    # 3. A user-wide clean filter that makes a same-size edit look clean.
+    def test_f3_user_wide_clean_filter_on_a_tracked_file_blocks(self):
+        (self.repo / '.gitattributes').write_text('credentials.txt filter=scrub\n')
+        (self.repo / 'credentials.txt').write_text('TOKEN=00000000\n')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-m', 'creds')
+        git(self.repo, 'push', 'origin', 'main')
+        (self.home / '.gitconfig').write_text('[filter "scrub"]\n\tclean = sed s/^TOKEN=.*/TOKEN=00000000/\n')
+        wt = self.worktree('f3', detach='main', age=False)
+        (wt / 'credentials.txt').write_text('TOKEN=abcdefgh\n')
+        self.age(wt)
+        row = self.scan()['f3']
+        self.assertEqual(row['group'], 'decide', row['why'])
+
+    def test_f3_a_filter_no_tracked_file_uses_does_not_block(self):
+        (self.home / '.gitconfig').write_text('[filter "lfs"]\n\tclean = git-lfs clean -- %f\n')
+        self.worktree('f3b')
+        row = self.scan()['f3b']
+        self.assertEqual(row['group'], 'done', row['why'])
+
+    # 4. Replacement refs that graft local history onto a remote commit.
+    def test_f4_replaced_history_is_not_saved(self):
+        c = self.clone(self.tmproot / 'f4', age=False)
+        git(c, 'switch', '--orphan', 'local-prehistory')
+        (c / 'only-here.txt').write_text('unique')
+        git(c, 'add', '.')
+        git(c, 'commit', '-m', 'local prehistory')
+        git(c, 'replace', '--graft', 'origin/main', 'HEAD')
+        git(c, 'switch', 'main')
+        git(c, 'branch', '-D', 'local-prehistory')
+        self.age(c)
+        row = self.scan()['proj']
+        self.assertEqual(row['group'], 'decide', row['why'])
+
+    # 5. The reftable ref format keeps reflogs where the tool does not look.
+    def test_f5_reftable_repository_is_not_inspected(self):
+        parent = self.tmproot / 'f5'
+        parent.mkdir()
+        r = git(parent, 'clone', '--ref-format=reftable', str(self.remote), 'proj', check=False)
+        if r.returncode != 0:
+            self.skipTest('this git cannot make a reftable clone')
+        c = parent / 'proj'
+        git(c, 'switch', '--detach', 'origin/main')
+        self.commit(c, 'only-here.txt', 'unique', 'experiment')
+        git(c, 'switch', '--detach', 'origin/main')
+        self.age(c)
+        row = self.scan()['proj']
+        self.assertEqual(row['group'], 'decide', row['why'])
+
+    # 6. A packaged file installed from a local folder exists nowhere else.
+    def venv(self, name, installer=True, direct_url=False):
+        (self.repo / '.git' / 'info' / 'exclude').write_text('.venv/\n')
+        wt = self.worktree(name, age=False)
+        venv = wt / '.venv'
+        site = venv / 'lib' / 'python3.11' / 'site-packages'
+        (site / 'personal_data').mkdir(parents=True)
+        (venv / 'pyvenv.cfg').write_text('home = /usr')
+        data = b'unique measurements'
+        (site / 'personal_data' / 'measurements.sqlite').write_bytes(data)
+        info = site / 'personal_data-0.0.1.dist-info'
+        info.mkdir()
+        import base64 as b64, hashlib as hl
+        digest = b64.urlsafe_b64encode(hl.sha256(data).digest()).rstrip(b'=').decode()
+        (info / 'RECORD').write_text(f'personal_data/measurements.sqlite,sha256={digest},{len(data)}\n')
+        if installer:
+            (info / 'INSTALLER').write_text('pip\n')
+        if direct_url:
+            (info / 'direct_url.json').write_text('{"url": "file:///tmp/pkg", "dir_info": {}}')
+        self.age(wt)
+        return wt
+
+    def test_f6_package_installed_from_a_local_folder_blocks(self):
+        self.venv('f6', direct_url=True)
+        row = self.scan('--allow-caches')['f6']
+        self.assertEqual(row['group'], 'decide', row['why'])
+
+    def test_f6_package_without_an_installer_record_blocks(self):
+        self.venv('f6b', installer=False)
+        row = self.scan('--allow-caches')['f6b']
+        self.assertEqual(row['group'], 'decide', row['why'])
+
+    def test_f6_package_installed_from_an_index_is_rebuildable(self):
+        self.venv('f6c')
+        row = self.scan('--allow-caches')['f6c']
+        self.assertEqual(row['group'], 'done', row['why'])
+
+    # 7. next-env.d.ts holding hand-written declarations.
+    def test_f7_hand_written_next_env_blocks(self):
+        (self.repo / '.git' / 'info' / 'exclude').write_text('next-env.d.ts\n')
+        wt = self.worktree('f7', age=False)
+        (wt / 'next-env.d.ts').write_text('/// <reference types="next" />\n\ndeclare module "legacy" {\n'
+                                          '  export function authorize(n: number): Promise<string>;\n}\n')
+        self.age(wt)
+        row = self.scan('--allow-caches')['f7']
+        self.assertEqual(row['group'], 'decide', row['why'])
+
+    def test_f7_generated_next_env_is_rebuildable(self):
+        (self.repo / '.git' / 'info' / 'exclude').write_text('next-env.d.ts\n')
+        wt = self.worktree('f7b', age=False)
+        (wt / 'next-env.d.ts').write_text(
+            '/// <reference types="next" />\n/// <reference types="next/image-types/global" />\n'
+            'import "./.next/types/routes.d.ts";\n\n// NOTE: This file should not be edited\n'
+            '// see https://nextjs.org/docs/app/api-reference/config/typescript for more information.\n')
+        self.age(wt)
+        row = self.scan('--allow-caches')['f7b']
+        self.assertEqual(row['group'], 'done', row['why'])
+
+    # 8. A Cursor chat opened on a copy whose folder name slugs to nothing.
+    def test_f8_cursor_chat_on_a_copy_with_a_non_ascii_name_is_matched(self):
+        wt = self.worktree('日本語')
+        slug = re.sub(r'[^A-Za-z0-9]+', '-', str(wt)).strip('-')
+        d = self.home / '.cursor' / 'projects' / slug / 'agent-transcripts' / 's'
+        d.mkdir(parents=True)
+        (d / 's.jsonl').write_text(json.dumps({'role': 'user', 'message': {'content': [
+            {'type': 'text', 'text': '<user_query>Continue</user_query>'}]}}) + '\n')
+        row = self.scan()['日本語']
+        self.assertEqual(row['group'], 'recent', row['why'])
+
+    def test_f8_cursor_chat_naming_a_claude_worktree_is_matched(self):
+        wt = self.worktree('named-in-cursor')
+        d = self.home / '.cursor' / 'projects' / 'somewhere-else' / 'agent-transcripts' / 's'
+        d.mkdir(parents=True)
+        (d / 's.jsonl').write_text(json.dumps({'role': 'assistant', 'message': {'content': [
+            {'type': 'tool_use', 'name': 'Read', 'input': {'path': str(wt) + '/a.txt'}}]}}) + '\n')
+        row = self.scan()['named-in-cursor']
+        self.assertEqual(row['group'], 'recent', row['why'])
 
 
 class ReadmeTest(unittest.TestCase):
