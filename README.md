@@ -55,9 +55,9 @@ and only the ones it can still prove are finished at that moment.
 
 | What you get | What that means in practice |
 | --- | --- |
-| **It knows what is still in use** | It checks whether a program has its working folder or an open file inside a copy, and whether the chat that made the copy was active recently. |
+| **It knows what is still in use** | It checks whether a program has its working folder or an open file inside a copy, and whether the Claude Code, Codex or Cursor chat that made the copy was active recently. |
 | **It finds work that exists nowhere else** | Unsaved, untracked and ignored files, unpushed commits and tags, and history kept only by a reflog or `ORIG_HEAD` all keep a copy out of "finished". |
-| **It proves "finished" before it removes** | The work has to be on the live remote (`git ls-remote`), checked again right before removal and once more after the slow step. There is no force option. |
+| **It proves "finished" before it removes** | The work has to be on the live remote (`git ls-remote`), checked again right before removal and once more after the slow step. Work that landed through a pull request counts, even when the branch was deleted after merging. There is no force option. |
 | **One page answers the question** | The page opens with what can go and up to how much space that is, then shows why every other copy is waiting. |
 | **Private by default** | The page, the plan and the scan history stay on your computer in a folder only you can read. The page makes no network requests. `--redact` writes a copy with paths, names and ids removed for sharing. |
 | **Nothing to install but the skill** | Python standard library only. It needs Python 3.9 or newer and git. |
@@ -246,8 +246,16 @@ local-only. The short version:
 | `--no-github` | Skip pull-request lookups. |
 | `--redact` | Also write a shareable page without paths, names or ids. |
 | `--no-history` | Do not read or add to the private scan history. |
-| `--allow-caches` | Treat the named rebuildable cache folders as safe to remove. Off by default; see `SKILL.md`. |
+| `--allow-caches` | Treat the named rebuildable cache folders, and any you list in the settings file, as safe to remove. Off by default; see `SKILL.md`. |
 | `--accept-unreadable NAME` | Linux only: a program name whose hidden details you accept as not working in these copies. |
+
+**Your own throwaway folders.** With `--allow-caches`, folder names listed in
+`~/.config/agent-copy-sort/settings.json` count as rebuildable too, under the
+same rules as the built-in ones:
+
+```json
+{"cache_folders": [".ai_cache", "dist"]}
+```
 
 **`remove`** acts on one scan plan and the ids you approved.
 
@@ -278,6 +286,8 @@ copy. A plan made under a different home folder is refused: scan again.
 | `Running programs could not be fully checked` and no copy is finished | Some of your own programs hide their details, so it cannot rule out that one is working in a copy. | On Linux, name the ones you accept with `--accept-unreadable NAME`. |
 | `Not fully checked before the time limit; run the scan again.` | The time budget ran out before every copy was checked. | Scan again with a larger `--time-limit`. |
 | `Refusing: ... can be read by other users` | The output folder is not private. | Use a new folder, or let it use the default. |
+| `Refusing: the settings file ... only you can change` | The settings file can be changed by other users, or is not a plain file. | `chmod 600` it. |
+| `Refusing: the cache folders listed in the settings file changed after this scan` | The list of your own throwaway folders changed between scan and remove. | Scan again and remove from the new plan. |
 | `remove` refuses a copy you approved | Something changed since the scan: a new file, a new commit, a program working there, or the remote no longer has the work. | Scan again and look at the new reason. |
 | `remove` says `this command does not place it in an agent or temp folder` | The scan was given `--temp-root` and `remove` was not. | Give `remove` the same `--temp-root`. |
 | A copy is in "your call" with `git could not read part of this copy` | Git has no permission to list a folder inside it, so nothing proves that folder is empty. | Fix the folder's permissions, or look inside it yourself, then scan again. |
@@ -304,6 +314,14 @@ names. `scan --redact` writes a second page with those removed.
 **Why does the page say "up to"?**
 Sizes are folder sizes. Copies of the same project can share storage, so
 removing one may free less than its listed size.
+
+**A copy's pull request was squash-merged. Why is it not "finished"?**
+A squash merge puts the work on the main branch as one new commit, so the
+copy's own commits are not on the remote by name. They still count as saved
+when the pull request's head covers them (GitHub keeps it), or when the
+commit's exact snapshot of files and folders is in the remote's history. An
+earlier draft that differs from what landed, even by one file, keeps the copy
+in "your call", because that version exists nowhere else.
 
 **What is `history.json`?**
 A small private file in the state folder with the time, the disk's free and

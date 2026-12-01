@@ -44,8 +44,10 @@ Standard library only. Needs git; gh, lsof and tmutil are used when present.
 from __future__ import annotations
 
 import argparse
+import base64
 import bisect
 import contextlib
+import csv
 import errno
 import glob
 import hashlib
@@ -63,6 +65,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -135,6 +138,10 @@ def _safe_env():
     # Never fetch missing objects from a promisor remote while inspecting
     # (git 2.45+; older git ignores it, and partial clones are refused anyway).
     env['GIT_NO_LAZY_FETCH'] = '1'
+    # Replacement refs (git replace) and grafts make local objects stand in for others, so a
+    # commit the remote advertises could appear to contain local-only history. Every traversal
+    # here reads the real objects; a repository that has replacements is not inspected.
+    env['GIT_NO_REPLACE_OBJECTS'] = '1'
     return env
 
 
@@ -408,6 +415,43 @@ def read_private_bytes(path):
         return fh.read()
 
 
+def settings_path(home):
+    """The user's settings file: $XDG_CONFIG_HOME/agent-copy-sort/settings.json, else ~/.config/..."""
+    env = os.environ.get('XDG_CONFIG_HOME') if str(home) == str(Path.home()) else None
+    base = Path(env) if env and os.path.isabs(env) else Path(home) / '.config'
+    return base / 'agent-copy-sort' / SETTINGS_NAME
+
+
+def load_cache_folders(path):
+    """Folder names the user lists as rebuildable in the settings file ("cache_folders"); [] when
+    there is no file. The file must belong to this user and be writable by no one else, since
+    a name on the list lets matching folders be deleted. Anything wrong with it raises."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        raise OutputError(f'the settings file {path} could not be checked ({e.strerror}).')
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise OutputError(f'the settings file {path} must be a regular file owned by you that only you can '
+                          'change (for example chmod 600).')
+    try:
+        data = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError) as e:
+        raise OutputError(f'the settings file {path} could not be read as JSON ({e}).')
+    names = data.get('cache_folders', []) if isinstance(data, dict) else None
+    if not isinstance(names, list):
+        raise OutputError(f'"cache_folders" in {path} must be a list of folder names.')
+    out = []
+    for n in names:
+        if not isinstance(n, str) or not n or len(n) > 100 or '/' in n or '\\' in n or '\0' in n \
+                or n in ('.', '..') or n.casefold() == '.git' or NEVER_CACHE_RE.match(n):
+            raise OutputError(f'"cache_folders" in {path} holds {n!r}, which is not a plain folder name '
+                              'that can be a cache.')
+        out.append(n)
+    return sorted(set(out))
+
+
 def default_state_dir(home):
     base = os.environ.get('XDG_STATE_HOME') if str(home) == str(Path.home()) else None
     return Path(base) / TOOL if base else Path(home) / '.local' / 'state' / TOOL
@@ -422,6 +466,8 @@ class Config:
         self.home = Path(real(home or Path.home()))
         self.recent_days = float(recent_days)
         self.allow_caches = bool(allow_caches)
+        self.cache_folders = []
+        self.settings_error = None
         self.github_requested = bool(github)
         self.github = self.github_requested and shutil.which('gh') is not None
         default_roots = [self.home / r for r in DEFAULT_ROOTS]
@@ -441,6 +487,11 @@ class Config:
                                     or self.home / '.claude'))
         self.cursor_home = Path(real(cursor_home or self.home / '.cursor'))
         self.state_dir = str(default_state_dir(self.home))
+        if self.allow_caches:
+            try:
+                self.cache_folders = load_cache_folders(settings_path(self.home))
+            except OutputError as e:
+                self.settings_error = str(e)
         self.budget = Budget(time_limit)
         BUDGET = self.budget
         self.now = time.time()
@@ -458,7 +509,8 @@ class Config:
                 'roots': [str(r) for r in self.explicit_roots],
                 'temp_roots': [str(t) for t in self.temp_roots], 'codex_home': str(self.codex_home),
                 'claude_dir': str(self.claude_dir), 'cursor_home': str(self.cursor_home),
-                'github': self.github, 'allow_caches': self.allow_caches, 'platform': platform.system()}
+                'github': self.github, 'allow_caches': self.allow_caches, 'cache_folders': list(self.cache_folders),
+                'platform': platform.system()}
 
     def store(self, name, path, state, detail=''):
         self.stores.append({'name': name, 'path': str(path), 'state': state, 'detail': detail})
@@ -870,12 +922,123 @@ def load_owners(cfg):
                                'archived': _opt_bool(archived, 'archived'), 'last': last, 'id': str(tid)})
             except (ValueError, TypeError) as e:
                 probs.append(f'A Codex thread record could not be used ({e}).')
+    # Cursor agent chats: <cursor home>/projects/<workspace>/agent-transcripts/<id>/<id>.jsonl,
+    # with subagents in <id>/subagents/. A record names no working folder. Its folders are the
+    # workspace the chat was opened on (the <workspace> name is that folder's path, see
+    # cursor_workspace) and every Cursor worktree its messages and tool calls name.
+    cproj = cfg.cursor_home / 'projects'
+    if os.path.lexists(cproj):
+        is_jsonl = lambda n: n.endswith('.jsonl')  # noqa: E731
+        files = []
+        for d in _enumerate_dirs(cproj, 1, 'agent-transcripts', probs, 'Cursor chats'):
+            files += _enumerate(d, 0, is_jsonl, probs, 'Cursor chats')
+            files += _enumerate(d, 1, is_jsonl, probs, 'Cursor chats')
+            for sd in _enumerate_dirs(d, 1, 'subagents', probs, 'Cursor chats'):
+                files += _enumerate(sd, 0, is_jsonl, probs, 'Cursor chats')
+        cfg.store('Cursor chats', cproj, 'searched', f'{len(files)} chat record(s)')
+        seg = rb'[^/"\\\s\'`<>]+'
+        # Agent copies a chat names anywhere in its text, cut back to the copy's own folder.
+        copy_re = re.compile(rb'(?:' + re.escape(str(cfg.cursor_home / 'worktrees').encode()) + rb'/' + seg + rb'(?:/' + seg
+                             + rb')?|' + re.escape(str(cfg.codex_home / 'worktrees').encode()) + rb'/' + seg + rb'(?:/' + seg
+                             + rb')?|/' + seg + rb'(?:/' + seg + rb')*?/\.claude/worktrees/' + seg + rb')')
+        workspaces = {}
+        for f in sorted(set(files)):
+            if cfg.budget.expired():
+                probs.append('Cursor chats were not all read before the time limit.')
+                break
+            try:
+                st = os.stat(f)
+                with open(f, 'rb') as fh:
+                    data = fh.read()
+                slug = Path(f).relative_to(cproj).parts[0]
+                if slug not in workspaces:
+                    workspaces[slug] = cursor_workspace(slug, cfg.budget)
+                folders = list(workspaces[slug])
+                for m in copy_re.finditer(data):
+                    folders.append(m.group(0).decode('utf-8', 'surrogateescape'))
+                if not workspaces[slug]:
+                    nofolder['Cursor chat'] = nofolder.get('Cursor chat', 0) + 1
+                title = '' if 'subagents' in Path(f).parts else _cursor_title(data)
+                # The workspace name itself also matches any copy whose path gives the same name
+                # (inspect_one), so a folder the search above could not find is still covered.
+                owners.append({'tool': 'Cursor', 'cwd': '', 'slug': slug, 'title': title, 'archived': False,
+                               'last': st.st_mtime, 'id': Path(f).stem})
+                for cwd in dict.fromkeys(real(x) for x in folders):
+                    owners.append({'tool': 'Cursor', 'cwd': cwd, 'title': title, 'archived': False,
+                                   'last': st.st_mtime, 'id': Path(f).stem})
+            except OSError as e:
+                probs.append(f'A Cursor chat could not be read ({Path(f).name}: {e.strerror}).')
+    else:
+        cfg.store('Cursor chats', cproj, 'absent')
     # A record with no working folder cannot be matched to any copy. It is ignored, and said so.
     for what, n in sorted(nofolder.items()):
-        note = f'{n} {what} record(s) name no working folder and were ignored.'
+        note = (f'{n} {what} record(s) name no working folder and were ignored.' if what != 'Cursor chat' else
+                f'{n} Cursor chat record(s) are named after a folder that was not found; they still protect '
+                'any copy whose path gives the same name.')
         if note not in cfg.warnings:
             cfg.warnings.append(note)
     return owners
+
+
+def _slug(name):
+    return re.sub(r'[^A-Za-z0-9]+', '-', name).strip('-')
+
+
+_WORKSPACES_SEEN = {}
+
+
+def cursor_workspace(slug, budget=None, root='/', limit=4000):
+    """The folders a Cursor project name can stand for: a list, empty when none exists.
+
+    Cursor names a project after its folder's path, with every run of characters other than
+    letters and digits turned into one '-' (/Users/me/.codex/worktrees/a1/app becomes
+    Users-me-codex-worktrees-a1-app). That loses where the folder breaks fall, so the name
+    is matched against folders that exist, from the top down, and every folder that fits is
+    returned (more matches only protect more copies). Only folders are listed; no file is
+    read."""
+    budget = budget or BUDGET
+    key = (slug, root)
+    if key in _WORKSPACES_SEEN:
+        return _WORKSPACES_SEEN[key]
+    listed, found = [0], []
+
+    def walk(folder, rest, depth):
+        if depth > 16 or listed[0] >= limit or len(found) >= 8 or budget.expired():
+            return
+        listed[0] += 1
+        try:
+            with os.scandir(folder) as it:
+                names = sorted(e.name for e in it if e.is_dir())
+        except OSError:
+            return
+        for n in names:
+            s = _slug(n)
+            if not s:
+                continue
+            here = os.path.join(folder, n)
+            if rest == s:
+                found.append(here)
+            elif rest.startswith(s + '-'):
+                walk(here, rest[len(s) + 1:], depth + 1)
+
+    if slug and _slug(slug) == slug:
+        walk(root, slug, 0)
+    _WORKSPACES_SEEN[key] = found
+    return found
+
+
+def _cursor_title(data):
+    """The first thing the user asked in a Cursor chat, for the page; '' when there is none."""
+    first = data.split(b'\n', 1)[0]
+    try:
+        rec = json.loads(first)
+        parts = rec['message']['content'] if rec.get('role') == 'user' else []
+        text = str(next((p.get('text') for p in parts if isinstance(p, dict) and isinstance(p.get('text'), str)), ''))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return ''
+    m = re.search(r'<user_query>\s*(.*?)\s*</user_query>', text, re.S)
+    text = re.sub(r'<[^>]+>', ' ', m.group(1) if m else text)
+    return ' '.join(text.split())[:100]
 
 
 def _enumerate_dirs(base, depth, name, problems, label):
@@ -1230,6 +1393,107 @@ def count_not_reachable(path, tips, exclude_args=(), exclude_shas=()):
     return int(r.out.strip())
 
 
+def commits_not_reachable(path, tips, exclude_args=(), exclude_shas=()):
+    """The commits reachable from tips but not from the exclusions; None when git failed."""
+    if not tips:
+        return []
+    lines = list(dict.fromkeys(tips)) + ['^' + s for s in dict.fromkeys(exclude_shas)]
+    r = git(path, 'rev-list', '--stdin', *(['--not', *exclude_args] if exclude_args else []),
+            input_text='\n'.join(lines) + '\n', timeout=60)
+    if not r.ok or git_complaint(r):
+        return None
+    out = r.out.split()
+    return out if all(SHA_RE.match(s) for s in out) else None
+
+
+# A commit kept only in this copy still loses none of its files when its exact snapshot (the
+# root tree: every name, permission, link and folder) is in the remote's history: an amend
+# that only reworded the message, a rebase or squash that produced the same tree. Its message,
+# author, date and parent links would be lost. More commits than this are not checked.
+CONTENT_CHECK_MAX = 300
+_OBJECTS_SEEN = {}
+
+
+def objects_reachable(path, include_args=(), include_shas=(), key=None):
+    """Every object id reachable from the given refs and commits; None when git failed.
+
+    `key`, when given, caches the answer for other copies of the same repository."""
+    shas = sorted(set(include_shas))
+    k = (key, tuple(include_args), tuple(shas)) if key else None
+    if k and k in _OBJECTS_SEEN:
+        return _OBJECTS_SEEN[k]
+    if not include_args and not shas:
+        return set()
+    r = git(path, 'rev-list', '--objects', '--stdin', *include_args,
+            input_text=''.join(s + '\n' for s in shas), timeout=180)
+    if not r.ok or git_complaint(r):
+        return None
+    found = {ln.split(' ', 1)[0] for ln in r.out.splitlines() if ln}
+    if k:
+        _OBJECTS_SEEN[k] = found
+    return found
+
+
+def unproven_by_content(path, commits, objects):
+    """The commits whose exact root tree is not in `objects`; None when git failed.
+
+    The whole tree object must be there, so a rename, a permission change, a deletion or a new
+    combination of existing files is never proven by the files alone."""
+    if objects is None:
+        return None
+    if len(commits) > CONTENT_CHECK_MAX:
+        return list(commits)
+    if not commits:
+        return []
+    trees = object_types(path, [c + '^{tree}' for c in commits])
+    if trees is None:
+        return None
+    left = []
+    for c in commits:
+        got = trees.get(c + '^{tree}')
+        if not got or got[1] != 'tree' or got[0] not in objects:
+            left.append(c)
+    return left
+
+
+def settle_history(row):
+    """Credit commits that are saved after all, before the copy is classified.
+
+    Two kinds of proof are added to the comparison with the remote-tracking branches: a
+    pull request's head commit (GitHub keeps it as refs/pull/<n>/head), and commits whose
+    exact tree is already in that history (see CONTENT_CHECK_MAX). The live check before
+    removal proves the same two things again against what the remote advertises then."""
+    f = row['git']
+    if not f.get('ok') or f.get('unsupported') or not f.get('head'):
+        return
+    proof = f.get('proof') or ['--remotes']
+    heads = (row.get('pr') or {}).get('head_oids') or []
+    if heads and (f.get('private_unpublished') or f.get('unpushed') or f.get('unpushed_proven')):
+        found = object_types(row['path'], heads)
+        heads = sorted({sha for sha, typ in (found or {}).values() if typ == 'commit'})
+    key = f.get('common')
+    credited = 0
+    target = f.get('unpushed_proven') if f.get('unpushed_proven') is not None else f.get('unpushed')
+    if target and f.get('has_remote'):
+        commits = commits_not_reachable(row['path'], [f['head']], proof, heads)
+        left = unproven_by_content(row['path'], commits, objects_reachable(row['path'], proof, heads, key)) \
+            if commits is not None else None
+        if left is not None:
+            credited += len(commits) - len(left)
+            f['unpushed_proven'] = len(left)
+            f['unpushed'] = min(f.get('unpushed') or 0, len(left))
+    if f.get('private_unpublished') and f.get('private_tips'):
+        extra = ['--branches', '--tags'] if f.get('worktree') else []
+        commits = commits_not_reachable(row['path'], f['private_tips'], [*proof, *extra], heads)
+        left = unproven_by_content(row['path'], commits,
+                                   objects_reachable(row['path'], [*proof, *extra], heads, key)) \
+            if commits is not None else None
+        if left is not None:
+            credited += len(commits) - len(left)
+            f['private_unpublished'] = len(left)
+    f['saved_by_content'] = credited
+
+
 # Opt-in (--allow-caches): rebuildable cache folders, matched by folder name.
 CACHE_DIR_NAMES = ('__pycache__', '.pytest_cache', '.ruff_cache', '.mypy_cache', '.next', 'node_modules')
 VENV_DIR_NAMES = ('.venv', 'venv')  # only when the folder holds pyvenv.cfg
@@ -1240,15 +1504,29 @@ CACHEDIR_TAG_SIGNATURE = b'Signature: 8a477f597d28d172789f06886806bc55'
 # regular executable file (removing a link never touches its target).
 VENV_PYTHON_LINK_RE = re.compile(r'^python(\d+(\.\d+)?)?$')
 NEVER_CACHE_RE = re.compile(r'^(\.env(\..*)?|.*\.(db|sqlite|sqlite3|pem|key|p12))$', re.IGNORECASE)
+# Single files that tools write and rewrite on their own, holding nothing a person typed:
+# Finder's folder view settings, the type file Next.js regenerates on every run, and
+# TypeScript's incremental build record. Exempt with --allow-caches when they are ignored
+# regular files, wherever they sit.
+CACHE_FILE_RE = re.compile(r'^(\.DS_Store|next-env\.d\.ts|.*\.tsbuildinfo)$')
+SETTINGS_NAME = 'settings.json'
 
 
-def cache_kind(path, rel):
-    """The allowlist entry that makes path/rel a rebuildable cache folder, or None."""
+def cache_kind(path, rel, extra=()):
+    """The allowlist entry that makes path/rel a rebuildable cache folder, or None.
+
+    `extra` holds the folder names the user listed in the settings file. A link whose name
+    is on the list and that points at a folder is a cache too: removing a copy deletes only
+    the link, never what it points at (a node_modules or .venv linked from the main project)."""
     full = os.path.join(path, rel)
-    if os.path.islink(full) or not os.path.isdir(full):
-        return None
     name = os.path.basename(rel)
-    if name in CACHE_DIR_NAMES:
+    if os.path.islink(full):
+        if (name in CACHE_DIR_NAMES or name in VENV_DIR_NAMES or name in extra) and os.path.isdir(full):
+            return 'link: ' + name
+        return None
+    if not os.path.isdir(full):
+        return None
+    if name in CACHE_DIR_NAMES or name in extra:
         return name
     if name in VENV_DIR_NAMES and os.path.isfile(os.path.join(full, 'pyvenv.cfg')):
         return name
@@ -1261,7 +1539,7 @@ def cache_kind(path, rel):
     return None
 
 
-def split_caches(path, ignored, tracked, budget, expand=None):
+def split_caches(path, ignored, tracked, budget, expand=None, names=()):
     """Split ignored entries into (still blocking, caches).
 
     An entry is exempt only when it sits entirely inside an allowlisted cache
@@ -1280,11 +1558,11 @@ def split_caches(path, ignored, tracked, budget, expand=None):
         return i < len(tracked) and tracked[i].startswith(rel + '/') or rel in tracked
 
     roots, verdict, kinds = {}, {}, {}
-    blocking = []
+    blocking, files = [], {}
 
     def kind_of(rel):
         if rel not in kinds:
-            kinds[rel] = cache_kind(path, rel)
+            kinds[rel] = cache_kind(path, rel, names)
         return kinds[rel]
 
     queue, expanded = list(ignored), set()
@@ -1305,7 +1583,11 @@ def split_caches(path, ignored, tracked, budget, expand=None):
                 if inner:
                     queue.extend(inner)
                     continue
-            blocking.append(entry)
+            single = _cache_file(path, entry, has_tracked)
+            if single:
+                files[entry] = single
+            else:
+                blocking.append(entry)
             continue
         if root not in verdict:
             verdict[root] = _check_cache(path, root, kind_of(root), has_tracked(root), budget)
@@ -1314,7 +1596,42 @@ def split_caches(path, ignored, tracked, budget, expand=None):
         else:
             blocking.append(entry + ' (' + verdict[root]['why'] + ')')
     caches = [{'path': r, 'kind': v['kind'], 'size_mb': round(v['bytes'] / 1048576, 1)} for r, v in sorted(roots.items())]
+    caches += [{'path': r, 'kind': k, 'size_mb': round(b / 1048576, 1)} for r, (k, b) in sorted(files.items())]
     return blocking, caches
+
+
+def _cache_file(path, entry, has_tracked):
+    """(kind, bytes) when entry is one of the tool-written files in CACHE_FILE_RE: an ignored,
+    readable regular file, not a link, with no tracked file of the same name. Else None."""
+    if entry.endswith('/') or not CACHE_FILE_RE.match(os.path.basename(entry)) or has_tracked(entry):
+        return None
+    full = os.path.join(path, entry)
+    try:
+        st = os.lstat(full)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or not _can_read(full):
+        return None
+    if os.path.basename(entry) == 'next-env.d.ts' and not _generated_next_env(full, st.st_size):
+        return None
+    return os.path.basename(entry) if not entry.endswith('.tsbuildinfo') else '*.tsbuildinfo', st.st_size
+
+
+NEXT_ENV_LINE_RE = re.compile(r'^\s*(///\s*<reference\s+(types|path)="[^"]*"\s*/>'
+                              r'|import\s+["\']\./\.next/[^"\']*["\'];?|//.*)?\s*$')
+
+
+def _generated_next_env(full, size):
+    """True when next-env.d.ts holds only what Next.js writes: reference lines, an import from
+    .next/, comments and blank lines. Anything a person added keeps it."""
+    if size > 4096:
+        return False
+    try:
+        with open(full, encoding='utf-8') as fh:
+            lines = fh.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return all(NEXT_ENV_LINE_RE.match(ln) for ln in lines)
 
 
 def _raise(err):
@@ -1333,14 +1650,14 @@ def parse_mountinfo(text):
 
 def linux_mount_points():
     """Every mount point on Linux, where a bind mount can sit on the same disk as its parent
-    and so cannot be told apart by comparing disks. Empty elsewhere and when it cannot be read."""
+    and so cannot be told apart by comparing disks. Empty elsewhere; None when it cannot be read."""
     if not sys.platform.startswith('linux'):
         return set()
     try:
         with open('/proc/self/mountinfo', errors='surrogateescape') as fh:
             return {real(m) for m in parse_mountinfo(fh.read())}
     except OSError:
-        return set()
+        return None
 
 
 def _can_read(path):
@@ -1362,9 +1679,24 @@ def _check_cache(path, root, kind, tracked, budget):
     if tracked:
         res['why'] = 'cache folder holds tracked files'
         return res
+    if kind.startswith('link: '):
+        # Only the link goes with the copy; nothing behind it is read or removed.
+        res['ok'] = True
+        return res
     top = real(path)
     base = os.path.join(path, root)
     mounts = linux_mount_points()
+    if mounts is None:
+        res['why'] = 'the list of mounted disks could not be read'
+        return res
+    # The cache folder itself, and every folder between the copy and it, must not be a mount
+    # point: deleting the copy would delete through it, into another disk or folder.
+    parts = root.split('/')
+    for i in range(1, len(parts) + 1):
+        p = os.path.join(path, *parts[:i])
+        if os.path.ismount(p) or real(p) in mounts:
+            res['why'] = f"{'/'.join(parts[:i])} is a mount point (another disk or folder is mounted there)"
+            return res
     try:
         for dirpath, dnames, fnames in os.walk(base, followlinks=False, onerror=_raise):
             if budget.expired():
@@ -1379,7 +1711,10 @@ def _check_cache(path, root, kind, tracked, budget):
                 return res
             for name in dnames + fnames:
                 full = os.path.join(dirpath, name)
-                if NEVER_CACHE_RE.match(name):  # checked first, for files and symlinks alike
+                # Checked first, for files and symlinks alike. Two narrow exceptions, both plain
+                # files: mypy's own cache database, and a file an installed Python package
+                # shipped, unchanged (see _packaged_file).
+                if NEVER_CACHE_RE.match(name) and not _tool_owned_file(base, kind, dirpath, name, full):
                     res['why'] = f'{name} is not a cache file'
                     return res
                 st = os.lstat(full)
@@ -1422,6 +1757,88 @@ def _check_cache(path, root, kind, tracked, budget):
         return res
     res['ok'] = True
     return res
+
+
+def _tool_owned_file(base, kind, dirpath, name, full):
+    """True for a file that matches NEVER_CACHE_RE by name but provably belongs to the tool
+    that made the cache: mypy's `cache.db` directly in a version folder of `.mypy_cache`, or,
+    in a virtual environment, a file inside site-packages that an installed package's RECORD
+    lists with the same SHA-256 (a certificate bundle such as certifi's cacert.pem)."""
+    try:
+        st = os.lstat(full)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if kind == '.mypy_cache':
+        return name == 'cache.db' and os.path.dirname(dirpath) == base and _is_mypy_database(full)
+    if kind in VENV_DIR_NAMES:
+        return _packaged_file(base, full)
+    return False
+
+
+def _is_mypy_database(full):
+    """True when the file is an SQLite database holding nothing but mypy's cache table
+    (files2, or files in older mypy: path, mtime, data). Opened read-only and immutable."""
+    try:
+        with open(full, 'rb') as fh:
+            if fh.read(16) != b'SQLite format 3\x00':
+                return False
+        con = sqlite3.connect('file:' + urllib.parse.quote(full) + '?mode=ro&immutable=1', uri=True, timeout=1)
+        try:
+            tables = con.execute("select name from sqlite_master where type = 'table'").fetchall()
+            if len(tables) != 1 or tables[0][0] not in ('files', 'files2'):
+                return False
+            cols = [r[1] for r in con.execute(f'pragma table_info({tables[0][0]})').fetchall()]
+            return cols == ['path', 'mtime', 'data']
+        finally:
+            con.close()
+    except (OSError, sqlite3.Error):
+        return False
+
+
+_RECORDS_SEEN = {}
+
+
+def _packaged_file(base, full):
+    """A file an installed package shipped, unchanged, from a package index: see below."""
+    parts = os.path.relpath(full, base).split(os.sep)
+    if len(parts) < 4 or parts[0] != 'lib' or not re.match(r'^python\d', parts[1]) or parts[2] != 'site-packages':
+        return False
+    site = os.path.join(base, *parts[:3])
+    if site not in _RECORDS_SEEN:
+        records = {}
+        try:
+            infos = [e.path for e in os.scandir(site) if e.name.endswith('.dist-info') and e.is_dir(follow_symlinks=False)]
+        except OSError:
+            infos = []
+        for info in infos:
+            try:
+                with open(os.path.join(info, 'RECORD'), newline='', encoding='utf-8') as fh:
+                    for row in csv.reader(fh):
+                        if len(row) >= 2 and row[1].startswith('sha256='):
+                            records[row[0]] = (row[1][len('sha256='):], info)
+            except (OSError, csv.Error, UnicodeDecodeError):
+                continue
+        _RECORDS_SEEN[site] = records
+    got = _RECORDS_SEEN[site].get('/'.join(parts[3:]))
+    if not got:
+        return False
+    want, info = got
+    # Matching the record proves the file is unchanged, not that another copy exists. A package an
+    # installer (INSTALLER) took from a package index has none of PEP 610's direct_url.json, which
+    # installers write for a local folder, a file, a URL or a VCS checkout; only those from an
+    # index can be downloaded again.
+    if not os.path.isfile(os.path.join(info, 'INSTALLER')) or os.path.lexists(os.path.join(info, 'direct_url.json')):
+        return False
+    h = hashlib.sha256()
+    try:
+        with open(full, 'rb') as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b''):
+                h.update(chunk)
+    except OSError:
+        return False
+    return base64.urlsafe_b64encode(h.digest()).rstrip(b'=').decode() == want
 
 
 def git_facts(path, cfg):
@@ -1499,6 +1916,13 @@ def git_facts(path, cfg):
     if alts and not f['worktree']:
         unsupported.append('its git objects are borrowed from another repository (alternates: '
                            + ', '.join(alts[:2]) + ')')
+    if any(k == 'extensions.refstorage' and v.strip().lower() != 'files' for _s, k, v in cfg_items) \
+            or os.path.isdir(os.path.join(common, 'reftable')):
+        unsupported.append('it keeps its branches and history log in the reftable format, which this tool cannot read')
+    rr = git(path, 'for-each-ref', '--count=1', '--format=%(refname)', 'refs/replace/')
+    if not rr.ok or git_complaint(rr) or rr.out.strip() or os.path.lexists(os.path.join(common, 'info', 'grafts')):
+        unsupported.append('it has replacement refs or grafts (git replace), which change what its history '
+                           'appears to contain')
     f['unsupported'] = unsupported
     if unsupported:
         f['remotes'] = {}
@@ -1572,8 +1996,19 @@ def git_facts(path, cfg):
                 if not files:
                     return None
                 return sorted(set(files))
-            ign, f['caches'] = split_caches(path, ign, tracked_names, cfg.budget, expand)
+            ign, f['caches'] = split_caches(path, ign, tracked_names, cfg.budget, expand, cfg.cache_folders)
         f['ignored'], f['ignored_sample'] = (len(ign), ign[:6]) if ign is not None else (None, [])
+    # A clean filter decides what git status compares, so a filter from the user's own or the
+    # system's git settings (repository-local ones stop inspection above) can make an edited
+    # file look unchanged. Any such filter that a tracked file here uses is reported.
+    defined = {k[len('filter.'):k.rindex('.')] for _s, k, _v in cfg_items if RISK_INSPECT.match(k)}
+    f['risk_filters'] = []
+    if defined and not f['risk_inspect']:
+        used = _filters_used(path)
+        if used is None:
+            unknown.append('file filters')
+        else:
+            f['risk_filters'] = sorted(used & defined)
     f['submodules'] = os.path.exists(os.path.join(path, '.gitmodules')) or bool(f.get('gitlinks'))
     r = git(path, 'ls-files', '-z', '--', ':(attr:filter=lfs)', timeout=60)
     f['lfs'] = bool(r.out.strip('\0')) if r.ok else None
@@ -1594,6 +2029,7 @@ def git_facts(path, cfg):
                          if usable_remote(u, path, cfg.copy_paths) and not re.search(r'[*?\[\\]', n))
     mixed = bool(proof_names) and len(proof_names) < len(f['remotes'])
     proof = [f'--remotes={n}' for n in proof_names] if mixed else ['--remotes']
+    f['proof'] = proof
     f['unpushed_proven'] = f['unpushed']
     if mixed and f['head']:
         n = count_not_reachable(path, [f['head']], proof)
@@ -1694,6 +2130,23 @@ def git_facts(path, cfg):
     return f
 
 
+def _filters_used(path):
+    """Names of the filter drivers that tracked files here use (the `filter` attribute); None when
+    git failed."""
+    r = git(path, 'ls-files', '-z', timeout=90)
+    if not r.ok or git_complaint(r):
+        return None
+    names = [x for x in r.out.split('\0') if x]
+    if not names:
+        return set()
+    r = git(path, 'check-attr', '--stdin', '-z', 'filter', input_text='\0'.join(names) + '\0', timeout=90)
+    if not r.ok or git_complaint(r):
+        return None
+    parts = r.out.split('\0')
+    return {parts[i + 2] for i in range(0, len(parts) - 2, 3)
+            if parts[i + 1] == 'filter' and parts[i + 2] not in ('unspecified', 'unset', 'set', '')}
+
+
 def _private_pseudorefs(path, gitdir, unknown):
     """Pseudoref values (ORIG_HEAD, FETCH_HEAD, ...) to add to the private
     history tips, so a commit kept only by ORIG_HEAD blocks removal like a
@@ -1760,8 +2213,10 @@ def attach_prs(row, items, complete, path):
     if items is None:
         row['pr'] = {'state': 'unavailable', 'items': []}
         return
-    same = [p for p in items if f.get('branch') and p.get('headRefName') == f['branch']
-            and not p.get('isCrossRepository')]
+    if f.get('branch'):
+        same = [p for p in items if p.get('headRefName') == f['branch'] and not p.get('isCrossRepository')]
+    else:
+        same = _detached_prs(path, f, items)
     covered = None
     for p in same:
         if p.get('state') != 'MERGED' or not f.get('head'):
@@ -1775,7 +2230,43 @@ def attach_prs(row, items, complete, path):
     row['pr'] = {'state': 'ok' if complete or same else 'incomplete',
                  'items': [{'number': p['number'], 'state': p['state'], 'title': p.get('title', ''),
                             'head_oid': p.get('headRefOid')} for p in same],
-                 'covers_head': covered, 'fork_matches': forks}
+                 'covers_head': covered, 'fork_matches': forks,
+                 # Every pull request's head commit, whatever its state: GitHub keeps each one on
+                 # the remote as refs/pull/<n>/head, which the live check before removal reads.
+                 'head_oids': pr_head_oids(items)}
+
+
+def pr_head_oids(items):
+    """Head commits of this repository's own pull requests (any state). Pull requests from
+    forks are left out, as they are for matching a branch."""
+    return sorted({p['headRefOid'] for p in items or [] if not p.get('isCrossRepository')
+                   and isinstance(p.get('headRefOid'), str) and SHA_RE.match(p['headRefOid'])})
+
+
+def _detached_prs(path, f, items):
+    """Pull requests from this repository whose head is, or contains, a detached HEAD.
+
+    Codex, Cursor and subagents often work without a branch, push the commit to a branch on
+    GitHub, and the branch is deleted when its pull request merges, so a branch name cannot
+    connect them. A HEAD already in the main branch is not matched: every later pull request
+    contains it."""
+    head = f.get('head')
+    if not head or f.get('in_default'):
+        return []
+    mine = [p for p in items if not p.get('isCrossRepository') and isinstance(p.get('headRefOid'), str)
+            and SHA_RE.match(p['headRefOid'])]
+    exact = [p for p in mine if p['headRefOid'] == head]
+    if exact:
+        return exact
+    have = object_types(path, [p['headRefOid'] for p in mine]) or {}
+    found = []
+    for p in mine:
+        if BUDGET.expired():
+            break
+        got = have.get(p['headRefOid'])
+        if got and got[1] == 'commit' and git(path, 'merge-base', '--is-ancestor', head, p['headRefOid']).ok:
+            found.append(p)
+    return found
 
 
 # ------------------------------------------------------------ classification
@@ -1857,6 +2348,10 @@ def blockers_for(row, cfg):
                                    'would be lost; finish or abort it first.'))
     if row.get('contains'):
         out.append(_b('contains', f"It contains another repository or copy: {row['contains'][0]}."))
+    if f.get('risk_filters'):
+        out.append(_b('helpers', 'Tracked files here go through a filter program from your git settings ('
+                      + ', '.join(f['risk_filters']) + '), which decides what git status sees as unchanged, so '
+                      'an edit could be hidden.'))
     if f.get('risk_inspect'):
         out.append(_b('helpers', 'Its own git settings define external filter programs ('
                       + ', '.join(f['risk_inspect']) + '); it was not inspected so they would not run.'))
@@ -1963,6 +2458,10 @@ def classify(row, cfg):
         why = 'Everything here is already in the main branch.'
     else:
         why = 'Work is saved on a remote branch.'
+    if f.get('saved_by_content'):
+        why += (f" {f['saved_by_content']} commit(s) kept only here have their exact files and folders already"
+                ' on the remote (for example an amend that only changed the message); their messages, authors'
+                ' and dates would be lost.')
     return 'done', why + ' Nothing local-only found.' + cache_note(f) + \
         ' (Remote evidence is cached; it is checked live again before removal.)'
 
@@ -2002,7 +2501,9 @@ def inspect_one(path, kind, cfg, owners, procev, others=(), with_size=True):
     row['identity'] = identity(path)
     row['git'] = git_facts(path, cfg)
     row['project'] = row['git'].get('repo') or Path(path).parent.name
-    row['owners'] = [dict(o) for o in owners if inside(o['cwd'], path)]
+    slug = _slug(path)
+    row['owners'] = [dict(o) for o in owners
+                     if (o['cwd'] and inside(o['cwd'], path)) or (o.get('slug') and o['slug'] == slug)]
     row['processes'] = procev.inside(path)
     own = {path, row['git'].get('common'), row['git'].get('gitdir')}
     row['contains'] = sorted(o for o in others if o not in own and inside(o, path))
@@ -2012,6 +2513,7 @@ def inspect_one(path, kind, cfg, owners, procev, others=(), with_size=True):
 
 def finish_row(r, cfg):
     f = r['git']
+    settle_history(r)
     r['group'], r['why'] = classify(r, cfg)
     r['chat'] = owner_label(r['owners'])
     r['last_touch_days'] = round((cfg.now - f['last_touch']) / DAY, 1) if f.get('last_touch') else None
@@ -2141,15 +2643,22 @@ def live_remote_check(row, copy_paths):
     if not ok:
         return False, 'could not compare with the remote'
     head = [f['head']] if f.get('head') else []
+    # A commit not on the remote still counts when its exact tree is in what the remote
+    # advertises right now (see CONTENT_CHECK_MAX).
     if f.get('worktree'):
         # HEAD itself must be on the remote; the rest of its private history may
         # instead sit on a local branch or tag, which stays after removal.
-        n = count_not_reachable(path, head, exclude_shas=present)
-        n2 = count_not_reachable(path, list(f.get('private_tips') or []), ['--branches', '--tags'],
-                                 exclude_shas=present)
-        n = None if n is None or n2 is None else n + n2
+        c1 = commits_not_reachable(path, head, exclude_shas=present)
+        c2 = commits_not_reachable(path, list(f.get('private_tips') or []), ['--branches', '--tags'],
+                                   exclude_shas=present)
+        u1 = unproven_by_content(path, c1, objects_reachable(path, (), present)) if c1 else c1
+        u2 = unproven_by_content(path, c2, objects_reachable(path, ('--branches', '--tags'), present)) \
+            if c2 else c2
+        n = None if u1 is None or u2 is None else len(u1) + len(u2)
     else:
-        n = count_not_reachable(path, list(f.get('private_tips') or []) + head, exclude_shas=present)
+        c = commits_not_reachable(path, list(f.get('private_tips') or []) + head, exclude_shas=present)
+        u = unproven_by_content(path, c, objects_reachable(path, (), present)) if c else c
+        n = None if u is None else len(u)
     if n is None:
         return False, 'could not compare with the remote'
     if n:
@@ -2204,7 +2713,10 @@ def history_scope(settings):
     """Short hash of what a scan covered and how it judged. Only scans with the
     same scope are drawn on one chart, so the points stay like for like."""
     keys = ('home', 'roots', 'temp_roots', 'codex_home', 'claude_dir', 'cursor_home', 'recent_days', 'allow_caches')
-    blob = json.dumps([(settings or {}).get(k) for k in keys], sort_keys=True, default=str)
+    scope = [(settings or {}).get(k) for k in keys]
+    if (settings or {}).get('cache_folders'):  # added later; left out when empty so older scans still match
+        scope.append(settings['cache_folders'])
+    blob = json.dumps(scope, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode('utf-8', 'surrogateescape')).hexdigest()[:12]
 
 
@@ -3044,7 +3556,7 @@ def render_html(report, redact=False, history=None):
 {cache_html}
 <section class="sec plain"><h3>Where it looked</h3><ul>{stores}</ul></section>
 {('<section class="sec plain"><h3>Scan warnings</h3><ul>' + warn + '</ul></section>') if warn else ''}
-<p class="foot">Source: a scan (no working copy is changed) of Claude Code copies (<code>.claude/worktrees</code>), Codex and Cursor copies, every worktree of each repository seen, and clones in the temp folders, matched to Claude and Codex chat records, running programs and pull requests.</p>
+<p class="foot">Source: a scan (no working copy is changed) of Claude Code copies (<code>.claude/worktrees</code>), Codex and Cursor copies, every worktree of each repository seen, and clones in the temp folders, matched to Claude, Codex and Cursor chat records, running programs and pull requests.</p>
 </div>
 <script>
 const ROWS={script_json(rows)};
@@ -3066,7 +3578,7 @@ def do_scan(cfg):
         cfg.warnings.append('GitHub CLI (gh) not available; pull requests were not checked.')
     for p in cfg.owner_problems:
         cfg.warnings.append(p)
-    owner_cwds = sorted({o['cwd'] for o in owners})
+    owner_cwds = sorted({o['cwd'] for o in owners if o['cwd']})
     found, leftovers, commons = discover(cfg, owner_cwds)
     rows = inspect_copies(found, cfg, owners, procev, commons)
     return {
@@ -3110,7 +3622,7 @@ def machine_inventory(cfg, plan):
     another copy. Returns (copy paths, common git folders), or None when the search did not
     finish."""
     owners = load_owners(cfg)
-    found, _leftovers, commons = discover(cfg, sorted({o['cwd'] for o in owners}))
+    found, _leftovers, commons = discover(cfg, sorted({o['cwd'] for o in owners if o['cwd']}))
     if cfg.discovery_incomplete:
         return None
     plan_commons = plan.get('commons') if isinstance(plan.get('commons'), list) else []
@@ -3162,6 +3674,9 @@ def cmd_scan(args):
     cfg = Config(home=args.home, roots=args.root or (), temp_roots=args.temp_root, codex_home=args.codex_home,
                  claude_dir=args.claude_dir, cursor_home=args.cursor_home, recent_days=args.recent_days,
                  github=not args.no_github, time_limit=args.time_limit, allow_caches=args.allow_caches)
+    if cfg.settings_error:
+        print(f'Refusing: {cfg.settings_error}', file=sys.stderr)
+        return 2
     try:
         out = ensure_private_dir(args.out or cfg.state_dir)
     except OutputError as e:
@@ -3234,7 +3749,8 @@ FINGERPRINT_KEYS = ('head', 'branch', 'changed', 'changed_sample', 'ignored', 'i
                     'hidden_sample', 'unpushed', 'unpushed_proven', 'locked', 'in_progress', 'private_tips',
                     'remote_tips', 'private_objects',
                     'tag_objects', 'private_unpublished', 'dependents', 'unknown', 'unsupported', 'alternates',
-                    'lfs', 'submodules', 'risk_inspect', 'risk_remote', 'gitdir', 'common', 'foreign_gitdir')
+                    'lfs', 'submodules', 'risk_inspect', 'risk_filters', 'risk_remote', 'gitdir', 'common',
+                    'foreign_gitdir')
 
 
 def fingerprint(f):
@@ -3284,9 +3800,15 @@ def recheck_target(entry, plan, cfg):
     if f.get('ok') and not _same_git_identity(f, old):
         return row, 'its git folder was replaced after the scan', ''
     add_alternate_dependents([row], commons)
-    if cfg.github and f.get('slug') and f.get('branch'):
-        items, complete = pr_for_branch(f['slug'], f['branch'])
+    if cfg.github and f.get('slug'):
+        every, every_complete = pr_list(f['slug'])
+        if f.get('branch'):
+            items, complete = pr_for_branch(f['slug'], f['branch'])
+        else:
+            items, complete = every, every_complete  # a detached HEAD is matched by its commit
         attach_prs(row, items, complete, path)
+        # Pull request heads credited when settling history; none when the list failed.
+        row['pr']['head_oids'] = pr_head_oids(every)
     else:
         row['pr'] = {'state': 'off', 'items': []}
     finish_row(row, cfg)
@@ -3376,6 +3898,13 @@ def cmd_remove(args):
         return 2
     if args.allow_caches and not s.get('allow_caches'):
         print('Refusing: --allow-caches was not used for this scan plan; run scan --allow-caches again, '
+              'review the new plan, and remove from that one.', file=sys.stderr)
+        return 2
+    if cfg.settings_error:
+        print(f'Refusing: {cfg.settings_error}', file=sys.stderr)
+        return 2
+    if args.allow_caches and sorted(s.get('cache_folders') or []) != cfg.cache_folders:
+        print('Refusing: the cache folders listed in the settings file changed after this scan; scan again, '
               'review the new plan, and remove from that one.', file=sys.stderr)
         return 2
     # Main checkouts known from the plan's repositories stay protected.
