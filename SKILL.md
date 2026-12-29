@@ -1,6 +1,6 @@
 ---
 name: agent-copy-sort
-description: Find the working copies that Claude Code, Codex and Cursor made of a codebase (git worktrees in their usual folders, worktrees of repositories it can see, and temp-folder clones), tell which ones are still being worked on, and produce a private page sorting them into in use, recently active, your call, and finished. Use when the disk is filling up from agent worktrees, when someone asks what their agents are still working on, or wants to clean up agent copies and free space safely.
+description: Find the working copies that Claude Code, Codex and Cursor made of a codebase (git worktrees in their usual folders, worktrees of repositories it can see, and temp-folder clones), tell which ones are still being worked on, and produce a private page sorting them into in use, recently active, your call, and finished. Use at task closeout to check a known working copy, or when someone asks what their agents are still working on or which copies can safely free space.
 license: MIT
 compatibility: Needs Python 3.9+ and git on macOS or Linux. Uses gh, lsof and tmutil when present.
 ---
@@ -21,6 +21,40 @@ finish, keeps a copy out of "finished". Only "finished" copies can be removed.
 program working there first. Each copy is checked right before acting and
 again after the slow live remote check, but a write that lands between the
 last check and the deletion can be lost.
+
+## Check one copy at closeout
+
+From outside the task's working copy, check its exact folder:
+
+```bash
+python3 <this-skill>/scripts/agent_copy_sort.py preview "/absolute/path/to/copy"
+```
+
+Preview still discovers other copies so it can check dependencies, then checks
+only the named copy for activity, local work and live remote evidence. It writes
+no plan, report, history or receipt and prunes no old output. Exit 0 means
+eligible at that check, 1 means held, and 2 means the command or settings need
+attention. An eligible preview is advice. For removal, use the scan plan and
+exact user approval below. Keep working copies with active or uncertain owners,
+and record why any task-owned copy remains. Chat history, scratch outside Git,
+system backups and service management are separate.
+
+### Keep paths you still need
+
+Set `protected_paths` in your private settings file
+(`~/.config/agent-copy-sort/settings.json` or under `$XDG_CONFIG_HOME`):
+
+```json
+{"protected_paths": ["~/work/retained", "/srv/project/runtime/data"]}
+```
+
+Use absolute paths or `~/` paths. A protected path keeps any copy containing it
+or contained by it, including when it points through a symlink. The named path,
+links along the way and the resolved target are checked, along with any private Git metadata
+the removal would delete. Use this for service workspaces, scheduled jobs or
+evidence you intend to keep. This setting applies without `--allow-caches`.
+Use one owner-writable JSON file for both settings when needed. Changing paths
+or their resolved targets requires reviewing a fresh scan before removal.
 
 ## 1. Scan (changes no working copy)
 
@@ -46,7 +80,7 @@ only scans run with the same folders and settings. `--no-history` neither
 reads nor writes it. The shareable page never includes it. It needs `git`; `gh`, `lsof` and `tmutil` are
 used when present. With `gh`, it asks GitHub about pull requests
 (`--no-github` turns that off). The page lists where it looked and what it
-could not check.
+could not check. An incomplete discovery or process listing keeps copies out of "finished".
 
 Where it looks: `.claude/worktrees` under `~/Desktop`, `~/code`, `~/Projects`,
 `~/src`, `~/dev` and every `--root`; every worktree of each repository found
@@ -234,7 +268,7 @@ own reflog and refs keep (unless a local branch or tag keeps it), and every
 annotated tag. A merged pull request's head counts only through GitHub's own
 `refs/pull/<n>/head`. A commit that is not advertised counts only when its
 exact tree is in the history of what the remote advertises at that moment. After that slow check everything is checked once more,
-right before the deletion; any change refuses it.
+right before the deletion. That check refreshes discovery, dependencies and the local protection settings.
 
 How each copy goes:
 

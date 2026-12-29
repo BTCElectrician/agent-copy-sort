@@ -124,12 +124,14 @@ class Base(unittest.TestCase):
 
     def cli(self, *args, out=None, extra=()):
         cmd = [sys.executable, str(SCRIPT), *args]
-        if args[0] in ('scan', 'remove'):
+        if args[0] in ('scan', 'preview', 'remove'):
             for name in self.accept:
                 cmd += ['--accept-unreadable', name]
         if args[0] == 'scan':
             cmd += ['--home', str(self.home), '--temp-root', str(self.tmproot), '--out', str(out or self.out),
                     '--no-github', '--time-limit', '120', *extra]
+        elif args[0] == 'preview':
+            cmd += ['--home', str(self.home), '--temp-root', str(self.tmproot), '--no-github', *extra]
         elif args[0] == 'remove':
             # Removal takes its settings from the machine and its own command line, never from the plan.
             cmd += ['--no-github', '--trash-dir', str(self.trash), '--temp-root', str(self.tmproot), *extra]
@@ -377,6 +379,266 @@ class DiscoveryTest(Base):
         stores = {s['name'] for s in self.report['stores']}
         self.assertIn('Cursor worktrees', stores)
         self.assertIn('Codex thread records', stores)
+
+
+class CloseoutPreviewTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.policy = self.home / '.config' / 'agent-copy-sort' / 'settings.json'
+        self.policy.parent.mkdir(parents=True)
+
+    def protect(self, *paths):
+        self.policy.write_text(json.dumps({'protected_paths': [str(p) for p in paths]}))
+
+    def preview_inprocess(self, path):
+        args = ['preview', str(path), '--home', str(self.home), '--temp-root', str(self.tmproot), '--no-github']
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = acs.main(args)
+        return rc, buf.getvalue()
+
+    def test_preview_checks_exact_copy_without_creating_or_pruning_evidence(self):
+        wt = self.worktree('closing')
+        self.worktree('closing-sibling')
+        out = self.home / '.local' / 'state' / 'agent-copy-sort'
+        out.mkdir(parents=True)
+        old = out / 'scan-20240101-010101-ffffff.json'
+        old.write_text('older scan evidence')
+        os.utime(old, (1, 1))
+        history = out / 'history.json'
+        history.write_text('existing history')
+        first = self.cli('preview', str(wt))
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertIn('Eligible at this check:', first.stdout)
+        self.assertNotIn('closing-sibling', first.stdout)
+        self.assertEqual({f.name: f.read_text() for f in out.iterdir()},
+                         {old.name: 'older scan evidence', history.name: 'existing history'})
+        self.assertFalse(self.out.exists())
+        self.assertIn('closing-sibling', git(self.repo, 'worktree', 'list').stdout)
+        self.commit(wt)
+        held = self.cli('preview', str(wt))
+        self.assertEqual(held.returncode, 1, held.stdout + held.stderr)
+        self.assertIn('Held:', held.stdout)
+        self.assertTrue(wt.is_dir())
+
+    def test_preview_holds_an_unknown_copy_or_a_subdirectory(self):
+        wt = self.worktree('exact')
+        (wt / 'subdir').mkdir()
+        for target in (wt / 'subdir', self.repo):
+            res = self.cli('preview', str(target))
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn('exact path', res.stderr)
+
+    def test_protect_nested_path_through_symlink_and_keep_unrelated_copy_eligible(self):
+        wt = self.worktree('protected')
+        alias = self.home / 'workspace-link'
+        alias.symlink_to(wt, target_is_directory=True)
+        self.protect('~/workspace-link/a.txt')
+        self.worktree('unrelated')
+        rows = self.scan()
+        self.assertIn('protected-path', self.codes(rows['protected']))
+        self.assertEqual(rows['unrelated']['group'], 'done')
+        preview = self.cli('preview', str(wt))
+        self.assertEqual(preview.returncode, 1, preview.stdout + preview.stderr)
+        self.assertIn('protected_paths', preview.stdout)
+        edited = json.loads(self.plan.read_text())
+        edited['copies'][0]['group'] = 'done'
+        self.plan.write_text(json.dumps(edited))
+        denied = self.remove(rows['protected']['id'])
+        self.assertEqual(denied.returncode, 1, denied.stdout + denied.stderr)
+        self.assertIn('protected_paths', denied.stdout)
+        self.assertTrue((wt / 'a.txt').is_file())
+
+    def test_protected_link_inside_an_aliased_copy_is_kept(self):
+        outside = self.home / 'outside'
+        outside.write_text('retained target')
+        (self.repo / 'link').symlink_to(outside)
+        git(self.repo, 'add', 'link')
+        git(self.repo, 'commit', '-m', 'publish link')
+        git(self.repo, 'push', 'origin', 'main')
+        wt = self.worktree('linked-entry')
+        alias = self.home / 'alias'
+        alias.symlink_to(wt, target_is_directory=True)
+
+        row = self.scan()['linked-entry']
+        self.assertEqual(row['group'], 'done', row['why'])
+
+        def add_protection(step, _row):
+            if step == 'live':
+                self.protect(alias / 'link')
+
+        with mock.patch.object(acs, '_after_slow_step', add_protection):
+            rc, out = self.remove_inprocess(row['id'])
+        self.assertEqual(rc, 1, out)
+        self.assertIn('settings changed', out)
+        row = self.scan()['linked-entry']
+        self.assertIn('protected-path', self.codes(row))
+        preview = self.cli('preview', str(wt))
+        self.assertEqual(preview.returncode, 1, preview.stdout + preview.stderr)
+        res = self.remove(row['id'])
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn('protected_paths', res.stdout)
+        self.assertTrue((wt / 'link').is_symlink())
+        self.assertEqual(outside.read_text(), 'retained target')
+
+    def test_protected_ancestor_keeps_a_linked_copy(self):
+        wt = self.worktree('protected-parent')
+        self.protect(wt.parent)
+        self.assertIn('protected-path', self.codes(self.scan()['protected-parent']))
+
+    def test_removal_refuses_policy_added_or_removed_since_scan(self):
+        wt = self.worktree('configuration-change')
+        row = self.scan()['configuration-change']
+        self.protect(wt)
+        res = self.remove(row['id'])
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn('protected_paths changed', res.stderr)
+        protected_row = self.scan()['configuration-change']
+        self.policy.unlink()
+        res = self.remove(protected_row['id'])
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn('protected_paths changed', res.stderr)
+        self.assertTrue(wt.exists())
+
+    def test_symlink_retargeted_during_live_check_prevents_removal(self):
+        wt = self.worktree('retarget')
+        alias = self.home / 'alias'
+        retained = self.home / 'retained'
+        retained.mkdir()
+        alias.symlink_to(retained, target_is_directory=True)
+        self.protect(alias)
+        row = self.scan()['retarget']
+        self.assertEqual(row['group'], 'done', row['why'])
+
+        def retarget(step, _row):
+            if step == 'live':
+                alias.unlink()
+                alias.symlink_to(wt, target_is_directory=True)
+
+        with mock.patch.object(acs, '_after_slow_step', retarget):
+            rc, out = self.remove_inprocess(row['id'])
+        self.assertEqual(rc, 1, out)
+        self.assertIn('settings changed', out)
+        self.assertTrue(wt.exists())
+
+    def test_untrusted_protection_settings_stop_preview_without_cache_flag(self):
+        wt = self.worktree('untrusted')
+        self.protect(wt)
+        self.policy.chmod(0o666)
+        res = self.cli('preview', str(wt))
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn('can be changed by other users', res.stderr)
+
+    def test_failed_discovery_refuses_scan_classification_preview_and_removal(self):
+        wt = self.worktree('directory-error')
+        row = self.scan()['directory-error']
+        real_iterdir = Path.iterdir
+
+        def broken(path):
+            if path == self.tmproot:
+                raise PermissionError(13, 'permission denied')
+            return real_iterdir(path)
+
+        with mock.patch.object(Path, 'iterdir', broken):
+            cfg = acs.Config(home=self.home, temp_roots=[self.tmproot], github=False)
+            report = acs.do_scan(cfg)
+            self.assertIn('discovery-incomplete', self.codes(report['copies'][0]))
+            rc, out = self.preview_inprocess(wt)
+            self.assertEqual(rc, 1, out)
+            self.assertIn('discovery was incomplete', out)
+            rc, out = self.remove_inprocess(row['id'])
+            self.assertEqual(rc, 2, out)
+            self.assertIn('could not all be listed', out)
+        self.assertTrue(wt.exists())
+
+    def test_worktree_list_warning_holds_preview_and_new_borrower_holds_removal(self):
+        clone = self.clone(self.tmproot, 'lender')
+        row = self.scan()['lender']
+        orig_git = acs.git
+
+        def warn(path, *args, **kwargs):
+            result = orig_git(path, *args, **kwargs)
+            if str(path) == str(clone / '.git') and args[:2] == ('worktree', 'list'):
+                return acs.Res(0, result.out, 'warning: incomplete worktree list')
+            return result
+
+        with mock.patch.object(acs, 'git', warn):
+            rc, out = self.preview_inprocess(clone)
+            self.assertEqual(rc, 1, out)
+            self.assertIn('Could not fully list', out)
+
+        borrower = self.tmproot / 'borrower'
+
+        def add_borrower(step, _row):
+            if step == 'live':
+                git(self.base, 'clone', '--shared', str(clone), str(borrower))
+
+        with mock.patch.object(acs, '_after_slow_step', add_borrower):
+            rc, out = self.remove_inprocess(row['id'])
+        self.assertEqual(rc, 1, out)
+        self.assertIn('final check', out)
+        self.assertTrue(clone.exists())
+        self.assertTrue(borrower.exists())
+
+    def test_unexpected_successful_listings_hold_preview(self):
+        wt = self.worktree('partial-list')
+        recorded = 'p123\0cfixture\0\nfcwd\0n/fixture/known\0\n'
+        for output in ('unexpected output\n', recorded + 'p456\0cfixture\0\n',
+                       recorded + 'p456\0cfixture\0\nf1\0n/fixture/file\0\n'):
+            with mock.patch.object(acs.shutil, 'which', return_value='/usr/sbin/lsof'), \
+                    mock.patch.object(acs, 'run', return_value=acs.Res(0, output)):
+                ev = acs.process_evidence(platform_name='darwin')
+            self.assertEqual(ev.state, 'incomplete')
+            with mock.patch.object(acs, 'process_evidence', return_value=ev):
+                rc, out = self.preview_inprocess(wt)
+            self.assertEqual(rc, 1, out)
+        git_result = acs.git(self.repo, 'worktree', 'list', '--porcelain', '-z')
+        self.assertTrue(acs.parse_worktree_list(git_result.out))
+        for malformed in (git_result.out + f'HEAD {head(wt)}\0\0', git_result.out.replace('\0\0', '\0', 1)):
+            self.assertIsNone(acs.parse_worktree_list(malformed))
+
+    def test_shared_borrower_with_git_pointer_under_root_preserves_lender(self):
+        lender = self.clone(self.tmproot, 'lender')
+        projects = self.base / 'projects'
+        projects.mkdir()
+        borrower = projects / 'borrower'
+        separate = self.base / 'separate.git'
+        git(projects, 'clone', '--shared', '--separate-git-dir', str(separate), str(lender), str(borrower))
+        rows = self.scan('--root', str(projects))
+        self.assertIn('dependents', self.codes(rows['lender']))
+        args = ('--root', str(projects))
+        preview = self.cli('preview', str(lender), extra=args)
+        self.assertEqual(preview.returncode, 1, preview.stdout + preview.stderr)
+        res = self.remove(rows['lender']['id'], extra=args)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertTrue((lender / '.git').is_dir())
+
+    def test_unreadable_owner_store_is_not_considered_absent(self):
+        wt = self.worktree('owner-store')
+        real_stat = os.stat
+
+        def denied(path, *args, **kwargs):
+            if Path(path) == self.home / '.claude' / 'projects':
+                raise PermissionError(13, 'permission denied')
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.object(acs.os, 'stat', denied):
+            rc, out = self.preview_inprocess(wt)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('discovery was incomplete', out)
+
+    def test_successful_lsof_with_warning_is_incomplete(self):
+        with mock.patch.object(acs.shutil, 'which', return_value='/usr/sbin/lsof'), \
+                mock.patch.object(acs, 'run', return_value=acs.Res(
+                    0, 'p123\0cfixture\0\nfcwd\0n/fixture/known\0\n', 'lsof: WARNING: incomplete output')):
+            ev = acs.process_evidence(platform_name='darwin')
+        self.assertEqual(ev.state, 'incomplete')
+        self.assertEqual(ev.inside('/fixture'), ['fixture(123)'])
+        wt = self.worktree('process-warning')
+        with mock.patch.object(acs, 'process_evidence', return_value=ev):
+            rc, out = self.preview_inprocess(wt)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('Running programs could not be checked', out)
 
 
 class OwnerRecordsTest(Base):
@@ -1125,7 +1387,7 @@ class GitHelperTest(Base):
         git(self.repo, 'remote', 'add', 'aaa', 'acstest::anything')
         row = self.scan()['helper']
         res = subprocess.run([sys.executable, str(SCRIPT), 'remove', '--plan', str(self.plan), '--ids', row['id'],  # ubs:ignore
-                              '--confirm', '--no-github', '--trash-dir', str(self.trash),
+                              '--confirm', '--no-github', '--trash-dir', str(self.trash), '--temp-root', str(self.tmproot),
                               *sum((['--accept-unreadable', n] for n in self.accept), [])],
                              capture_output=True, text=True, env=env, timeout=300)  # ubs:ignore -- argv list
         self.assertFalse(marker.exists(), res.stdout + res.stderr)
@@ -2292,7 +2554,7 @@ class CacheSettingsTest(Base):
         self.write_settings(['output'], mode=0o666)
         res = self.cli('scan', extra=('--allow-caches',))
         self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
-        self.assertIn('only you can change', res.stderr)
+        self.assertIn('can be changed by other users', res.stderr)
 
     def test_bad_names_are_refused(self):
         for bad in (['.git'], ['a/b'], ['..'], [''], ['keys.pem'], 'output', [7]):
@@ -2300,8 +2562,8 @@ class CacheSettingsTest(Base):
             res = self.cli('scan', extra=('--allow-caches',))
             self.assertEqual(res.returncode, 2, (bad, res.stdout + res.stderr))
 
-    def test_settings_are_ignored_without_the_flag(self):
-        self.write_settings(['output'], mode=0o666)
+    def test_cache_names_are_ignored_without_the_flag(self):
+        self.write_settings(['output', '.git'])
         self.filled('noflag', {'output/x': 'x'})
         row = self.scan()['noflag']
         self.assertEqual(row['group'], 'decide')

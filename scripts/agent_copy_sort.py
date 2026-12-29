@@ -49,7 +49,6 @@ import bisect
 import contextlib
 import csv
 import errno
-import glob
 import hashlib
 import html
 import json
@@ -422,24 +421,22 @@ def settings_path(home):
     return base / 'agent-copy-sort' / SETTINGS_NAME
 
 
-def load_cache_folders(path):
-    """Folder names the user lists as rebuildable in the settings file ("cache_folders"); [] when
-    there is no file. The file must belong to this user and be writable by no one else, since
-    a name on the list lets matching folders be deleted. Anything wrong with it raises."""
+def read_settings(path):
+    """Read the user's policy without accepting a substituted settings file."""
     try:
-        st = os.lstat(path)
+        os.lstat(path)
     except FileNotFoundError:
-        return []
+        return {}
     except OSError as e:
         raise OutputError(f'the settings file {path} could not be checked ({e.strerror}).')
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
-        raise OutputError(f'the settings file {path} must be a regular file owned by you that only you can '
-                          'change (for example chmod 600).')
-    try:
-        data = json.loads(Path(path).read_text(encoding='utf-8'))
-    except (OSError, ValueError) as e:
-        raise OutputError(f'the settings file {path} could not be read as JSON ({e}).')
-    names = data.get('cache_folders', []) if isinstance(data, dict) else None
+    data = read_private_json(path, 'settings file')
+    if not isinstance(data, dict):
+        raise OutputError(f'the settings file {path} must contain a JSON object.')
+    return data
+
+
+def cache_folder_names(data, path):
+    names = data.get('cache_folders', [])
     if not isinstance(names, list):
         raise OutputError(f'"cache_folders" in {path} must be a list of folder names.')
     out = []
@@ -450,6 +447,51 @@ def load_cache_folders(path):
                               'that can be a cache.')
         out.append(n)
     return sorted(set(out))
+
+
+def protected_locations(name):
+    """The named path, each traversed symlink entry, and the final target."""
+    locations = {os.path.normpath(name)}
+    pending = list(reversed(Path(name).parts[1:]))
+    current = os.sep
+    links = 0
+    while pending:
+        part = pending.pop()
+        if part == '..':
+            current = os.path.dirname(current)
+            continue
+        candidate = os.path.join(current, part)
+        try:
+            target = os.readlink(candidate)
+        except OSError as e:
+            if e.errno not in (errno.EINVAL, errno.ENOENT, errno.ENOTDIR):
+                raise OutputError(f'Could not resolve protected path {name} ({e.strerror}).')
+            current = candidate
+            continue
+        locations.add(candidate)
+        links += 1
+        if links > 40:
+            raise OutputError(f'Could not resolve protected path {name} (too many symlinks).')
+        target_parts = Path(target).parts
+        if os.path.isabs(target):
+            current = os.sep
+            target_parts = target_parts[1:]
+        pending.extend(reversed(target_parts))
+    return locations | {current}
+
+
+def protected_path_names(data, path, home):
+    paths = data.get('protected_paths', [])
+    if not isinstance(paths, list):
+        raise OutputError(f'"protected_paths" in {path} must be a list of absolute paths or ~/ paths.')
+    out = set()
+    for name in paths:
+        if isinstance(name, str) and name.startswith('~/'):
+            name = os.path.join(home, name[2:])
+        if not isinstance(name, str) or not os.path.isabs(name) or '\0' in name:
+            raise OutputError(f'"protected_paths" in {path} must contain only absolute paths or ~/ paths.')
+        out.update(protected_locations(name))
+    return sorted(out)
 
 
 def default_state_dir(home):
@@ -468,18 +510,19 @@ class Config:
         self.allow_caches = bool(allow_caches)
         self.cache_folders = []
         self.settings_error = None
+        self.policy_file = settings_path(self.home)
+        self.protected_paths = []
         self.github_requested = bool(github)
         self.github = self.github_requested and shutil.which('gh') is not None
         default_roots = [self.home / r for r in DEFAULT_ROOTS]
         self.explicit_roots = [Path(real(r)) for r in roots]
-        self.roots = [r for r in dict.fromkeys(Path(real(r)) for r in default_roots + self.explicit_roots)
-                      if r.is_dir()]
+        self.roots = list(dict.fromkeys(Path(real(r)) for r in default_roots + self.explicit_roots))
         if temp_roots:
             temps = [Path(real(t)) for t in temp_roots]
         else:
             temps = [Path(real('/private/tmp' if sys.platform == 'darwin' else '/tmp')),
                      Path(real(tempfile.gettempdir()))]
-        self.temp_roots = [t for t in dict.fromkeys(temps) if t.is_dir()]
+        self.temp_roots = list(dict.fromkeys(temps))
         env_home = str(self.home) == str(Path.home())
         self.codex_home = Path(real(codex_home or (env_home and os.environ.get('CODEX_HOME'))
                                     or self.home / '.codex'))
@@ -487,11 +530,10 @@ class Config:
                                     or self.home / '.claude'))
         self.cursor_home = Path(real(cursor_home or self.home / '.cursor'))
         self.state_dir = str(default_state_dir(self.home))
-        if self.allow_caches:
-            try:
-                self.cache_folders = load_cache_folders(settings_path(self.home))
-            except OutputError as e:
-                self.settings_error = str(e)
+        try:
+            self.protected_paths, self.cache_folders = self.read_policy()
+        except OutputError as e:
+            self.settings_error = str(e)
         self.budget = Budget(time_limit)
         BUDGET = self.budget
         self.now = time.time()
@@ -499,10 +541,16 @@ class Config:
         self.stores = []
         self.owner_problems = []
         self.main_checkouts = set()
-        self.source_repos = set(source_repositories(self.roots))
+        self.source_repos = set()
         self.discovery_incomplete = False
         self.copy_paths = set()
         self.inventory = None
+
+    def read_policy(self):
+        data = read_settings(self.policy_file)
+        protected = protected_path_names(data, self.policy_file, self.home)
+        caches = cache_folder_names(data, self.policy_file) if self.allow_caches else []
+        return protected, caches
 
     def settings(self):
         return {'home': str(self.home), 'recent_days': self.recent_days,
@@ -510,7 +558,7 @@ class Config:
                 'temp_roots': [str(t) for t in self.temp_roots], 'codex_home': str(self.codex_home),
                 'claude_dir': str(self.claude_dir), 'cursor_home': str(self.cursor_home),
                 'github': self.github, 'allow_caches': self.allow_caches, 'cache_folders': list(self.cache_folders),
-                'platform': platform.system()}
+                'protected_paths': list(self.protected_paths), 'platform': platform.system()}
 
     def store(self, name, path, state, detail=''):
         self.stores.append({'name': name, 'path': str(path), 'state': state, 'detail': detail})
@@ -531,17 +579,57 @@ def classify_kind(path, cfg):
     return 'Other worktree'
 
 
-def source_repositories(roots):
-    """Repositories (a real `.git` folder) at or up to two levels below each
-    search root: the originals. They are never removable, whatever folder
-    they sit in."""
-    out = set()
-    for root in roots:
-        for pat in ('.git', '*/.git', '*/*/.git'):
-            for g in glob.glob(glob.escape(str(root)) + '/' + pat):
-                if os.path.isdir(g) and not os.path.islink(g):
-                    out.add(real(os.path.dirname(g)))
-    return out
+def discovery_problem(cfg, message):
+    cfg.discovery_incomplete = True
+    if message not in cfg.warnings:
+        cfg.warnings.append(message)
+
+
+def discovery_stat(path, cfg, follow=True):
+    try:
+        return os.stat(path, follow_symlinks=follow)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as e:
+        discovery_problem(cfg, f'Could not check {path} during discovery ({e.strerror}).')
+        return None
+
+
+def discovery_dirs(path, cfg, optional=False, hidden=True):
+    try:
+        children = sorted(Path(path).iterdir())
+    except FileNotFoundError:
+        if not optional:
+            discovery_problem(cfg, f'{path} disappeared during discovery.')
+        return []
+    except OSError as e:
+        discovery_problem(cfg, f'Could not list {path} during discovery ({e.strerror}).')
+        return []
+    dirs = []
+    for child in children:
+        if hidden or not child.name.startswith('.'):
+            st = discovery_stat(child, cfg)
+            if st and stat.S_ISDIR(st.st_mode):
+                dirs.append(child)
+    return dirs
+
+
+def repository_marker(path, cfg):
+    st = discovery_stat(Path(path) / '.git', cfg, follow=False)
+    if st is None:
+        return False
+    if stat.S_ISDIR(st.st_mode):
+        return True
+    if stat.S_ISREG(st.st_mode):
+        # Distinguish ordinary stranded marker files from an unreadable gitdir pointer.
+        try:
+            with open(Path(path) / '.git', 'rb') as fh:
+                return fh.read(8) == b'gitdir: '
+        except OSError as e:
+            discovery_problem(cfg, f'Could not read the Git marker for {path} ({e.strerror}).')
+    elif stat.S_ISLNK(st.st_mode):
+        discovery_problem(cfg, f'Could not verify the symlinked Git marker for {path}.')
+    return False
 
 
 def _safe_iterdir(p):
@@ -567,19 +655,40 @@ def _is_empty_tree(p, limit=2000):
 
 
 def parse_worktree_list(out):
-    """Parse `git worktree list --porcelain -z` (NUL-delimited; paths may hold newlines)."""
-    entries, cur = [], {}
-    for field in out.split('\0'):
-        if field == '':
-            if cur:
-                entries.append(cur)
-                cur = {}
-            continue
-        key, _, val = field.partition(' ')
-        cur[key] = val if val else True
-    if cur:
-        entries.append(cur)
-    return [e for e in entries if 'worktree' in e]
+    """Return complete NUL-delimited worktree records, or None."""
+    if not out.endswith('\0\0'):
+        return None
+    entries = []
+    for record in out[:-2].split('\0\0'):
+        fields = [f.partition(' ') for f in record.split('\0')]
+        keys = [key for key, _, _ in fields]
+        if keys[0] != 'worktree' or not keys[-1] or len(keys) != len(set(keys)):
+            return None
+        entry = {key: value if sep else True for key, sep, value in fields}
+        path = entry['worktree']
+        if not isinstance(path, str) or not os.path.isabs(path):
+            return None
+        if not entry.get('bare') and not SHA_RE.fullmatch(str(entry.get('HEAD', ''))):
+            return None
+        entries.append(entry)
+    return entries
+
+
+def read_worktree_list(path):
+    result = git(path, 'worktree', 'list', '--porcelain', '-z', timeout=20)
+    entries = parse_worktree_list(result.out) if result.ok and not git_complaint(result) else None
+    return entries, _said(result)
+
+
+def add_worktree_list(cfg, common, add):
+    entries, detail = read_worktree_list(common)
+    if not entries:
+        discovery_problem(cfg, f'Could not fully list the working copies of {common}{detail}.')
+        return
+    cfg.main_checkouts.add(real(entries[0]['worktree']))
+    for entry in entries[1:]:
+        if not entry.get('bare'):
+            add(entry['worktree'])
 
 
 def discover(cfg, owner_cwds):
@@ -592,7 +701,8 @@ def discover(cfg, owner_cwds):
             skipped_links.append(str(p))  # a symlink could point at a main checkout
             return
         p = real(p)
-        if os.path.isdir(p) and (has_git(p) or not require_git) and p not in found:
+        st = discovery_stat(p, cfg)
+        if st and stat.S_ISDIR(st.st_mode) and (not require_git or repository_marker(p, cfg)) and p not in found:
             found[p] = classify_kind(p, cfg)
 
     def out_of_time(where):
@@ -610,37 +720,41 @@ def discover(cfg, owner_cwds):
         if out_of_time(str(root)):
             break
         n = 0
-        for pat in ('.claude/worktrees/*', '*/.claude/worktrees/*'):
-            for p in glob.glob(glob.escape(str(root)) + '/' + pat):
+        children = discovery_dirs(root, cfg, optional=root not in cfg.explicit_roots, hidden=False)
+        for base in [root, *children]:
+            for p in discovery_dirs(base / '.claude' / 'worktrees', cfg, optional=True):
                 n += 1
                 add(p, require_git=False)
-        # Seed every repository under the root so its worktrees elsewhere are found.
-        for pat in ('.git', '*/.git', '*/*/.git'):
-            for g in glob.glob(glob.escape(str(root)) + '/' + pat):
-                if os.path.isdir(g) and not os.path.islink(g):
-                    seeds.add(os.path.dirname(g))
+        candidates = [root, *children]
+        for child in children:
+            candidates.extend(discovery_dirs(child, cfg, hidden=False))
+        # Original repositories seed worktree lists and can never be removed.
+        for candidate in candidates:
+            st = discovery_stat(candidate / '.git', cfg, follow=False)
+            if st and stat.S_ISDIR(st.st_mode):
+                source = real(candidate)
+                cfg.source_repos.add(source)
+                seeds.add(source)
+            elif st and repository_marker(candidate, cfg):
+                seeds.add(real(candidate))
         cfg.store('Claude Code worktrees and repositories', root, 'searched',
                   f'{n} .claude/worktrees entr(ies)')
 
     # Codex: <codex home>/worktrees/<name> or .../<id>/<repo>; Cursor the same.
     for label, wt in (('Codex worktrees', cfg.codex_home / 'worktrees'),
                       ('Cursor worktrees', cfg.cursor_home / 'worktrees')):
-        if not wt.is_dir():
-            cfg.store(label, wt, 'absent')
-            continue
-        cfg.store(label, wt, 'searched')
-        for top in _safe_iterdir(wt):
+        entries = discovery_dirs(wt, cfg, optional=True)
+        cfg.store(label, wt, 'searched' if entries or discovery_stat(wt, cfg) else 'absent')
+        for top in entries:
             if out_of_time(str(wt)):
                 break
             if top.is_symlink():
                 skipped_links.append(str(top))
                 continue
-            if not top.is_dir():
-                continue
-            if has_git(str(top)):
+            if repository_marker(top, cfg):
                 add(top)
                 continue
-            kids = [k for k in _safe_iterdir(top) if k.is_dir() and has_git(str(k))]
+            kids = [k for k in discovery_dirs(top, cfg) if repository_marker(k, cfg)]
             for k in kids:
                 add(k)
             if not kids:
@@ -652,47 +766,42 @@ def discover(cfg, owner_cwds):
     # Temp folders: a clone at depth 1 or 2.
     for t in cfg.temp_roots:
         cfg.store('Temp folder clones', t, 'searched')
-        for top in _safe_iterdir(t):
+        for top in discovery_dirs(t, cfg):
             if out_of_time(str(t)):
                 break
-            try:
-                if TEMP_SKIP_RE.match(top.name) or not top.is_dir():
-                    continue
-                if top.is_symlink():
-                    skipped_links.append(str(top))
-                    continue
-                if has_git(str(top)):
-                    add(top)
-                    continue
-                for k in _safe_iterdir(top):
-                    if k.is_dir() and has_git(str(k)):
-                        add(k)
-            except OSError:
+            if TEMP_SKIP_RE.match(top.name):
                 continue
+            if top.is_symlink():
+                skipped_links.append(str(top))
+                continue
+            if repository_marker(top, cfg):
+                add(top)
+                continue
+            for k in discovery_dirs(top, cfg):
+                if repository_marker(k, cfg):
+                    add(k)
 
-    # Every repository seen (seeds, owner cwds, copies found so far): its worktrees.
+    # Every known repository's worktree list must be accounted for. Owner
+    # directories can legitimately be missing or outside of Git.
     commons = set()
-    for p in sorted(seeds) + list(owner_cwds) + list(found):
+    known = seeds | set(found)
+    for p in sorted(known | set(owner_cwds)):
         if out_of_time('repository worktree lists'):
             break
-        if not os.path.isdir(p):
+        st = discovery_stat(p, cfg)
+        if not st or not stat.S_ISDIR(st.st_mode):
+            if p in known:
+                discovery_problem(cfg, f'A known repository could not be opened: {p}.')
             continue
         r = git(p, 'rev-parse', '--path-format=absolute', '--git-common-dir', timeout=10)
-        if r.ok and r.out.strip():
-            commons.add(real(r.out.strip()))
+        if r.ok and r.out.strip() and not git_complaint(r):
+            commons.add(real(r.out.rstrip('\n')))
+        elif p in known or not r.err.startswith('fatal: not a git repository'):
+            discovery_problem(cfg, f'Could not find the Git directory for {p}.')
     for common in sorted(commons):
         if out_of_time('repository worktree lists'):
             break
-        r = git(common, 'worktree', 'list', '--porcelain', '-z', timeout=20)
-        if not r.ok:
-            continue
-        entries = parse_worktree_list(r.out)
-        for i, e in enumerate(entries):
-            p = e['worktree']
-            if i == 0:
-                cfg.main_checkouts.add(real(p))  # the main checkout is never a copy
-            elif not e.get('bare'):
-                add(p, canonical=False)  # git registered it; its identity is checked later
+        add_worktree_list(cfg, common, lambda p: add(p, canonical=False))
     if skipped_links:
         cfg.warnings.append(f'{len(skipped_links)} symlinked folder(s) were not followed, '
                             'so they cannot point the scan at another repository.')
@@ -824,7 +933,7 @@ def load_owners(cfg):
     # Claude desktop app session records (macOS and Linux locations).
     for base in (home / 'Library/Application Support/Claude/claude-code-sessions',
                  home / '.config/Claude/claude-code-sessions'):
-        if not os.path.lexists(base):
+        if not discovery_stat(base, cfg, follow=False):
             cfg.store('Claude desktop sessions', base, 'absent')
             continue
         files = _enumerate(base, 2, lambda n: n.startswith('local_') and n.endswith('.json'), probs,
@@ -858,7 +967,7 @@ def load_owners(cfg):
 
     # Claude CLI transcripts: cwd from the records, mtime = last activity.
     proj = cfg.claude_dir / 'projects'
-    if os.path.lexists(proj):
+    if discovery_stat(proj, cfg, follow=False):
         is_jsonl = lambda n: n.endswith('.jsonl')  # noqa: E731
         files = _enumerate(proj, 1, is_jsonl, probs, 'Claude Code transcripts')
         for d in _enumerate_dirs(proj, 2, 'subagents', probs, 'Claude Code transcripts'):
@@ -894,7 +1003,7 @@ def load_owners(cfg):
     # Codex: a consistent read-only snapshot through SQLite's backup API.
     dbs = []
     for s in _enumerate(cfg.codex_home, 0, lambda n: re.fullmatch(r'state_\d+\.sqlite', n) is not None, probs,
-                        'Codex thread records') if os.path.lexists(cfg.codex_home) else []:
+                        'Codex thread records') if discovery_stat(cfg.codex_home, cfg, follow=False) else []:
         dbs.append((int(re.fullmatch(r'state_(\d+)\.sqlite', Path(s).name).group(1)), s))
     if not dbs:
         cfg.store('Codex thread records', cfg.codex_home, 'absent')
@@ -927,7 +1036,7 @@ def load_owners(cfg):
     # workspace the chat was opened on (the <workspace> name is that folder's path, see
     # cursor_workspace) and every Cursor worktree its messages and tool calls name.
     cproj = cfg.cursor_home / 'projects'
-    if os.path.lexists(cproj):
+    if discovery_stat(cproj, cfg, follow=False):
         is_jsonl = lambda n: n.endswith('.jsonl')  # noqa: E731
         files = []
         for d in _enumerate_dirs(cproj, 1, 'agent-transcripts', probs, 'Cursor chats'):
@@ -1170,20 +1279,33 @@ def process_evidence(proc_root='/proc', platform_name=None):
         return ProcEvidence('ok', paths, '', accepted)
     if shutil.which('lsof') is None:
         return ProcEvidence('unavailable', {}, 'no process lister (lsof) found')
-    r = run(['lsof', '-nP', '-w', '-u', str(os.getuid()), '-Fpcn'], timeout=60)
+    r = run(['lsof', '-nP', '-u', str(os.getuid()), '-Fpcfn0'], timeout=60)
     if not r.ok or not r.out.strip():
         return ProcEvidence('failed', {}, f'lsof failed (exit {r.rc}): {r.err.strip()[:200]}')
-    pid = comm = ''
-    names = {}
-    for line in r.out.splitlines():
-        if line.startswith('p'):
-            pid = line[1:]
-        elif line.startswith('c'):
-            comm = line[1:]
-        elif line.startswith('n/'):
-            names.setdefault(line[1:], set()).add(f'{comm}({pid})')
-    for n, labels in names.items():
-        paths.setdefault(real(n), set()).update(labels)
+    records = r.out.split('\0\n')
+    malformed = records[-1] != ''
+    owner = ''
+    had_cwd = False
+    for record in records[:-1]:
+        fields = record.split('\0')
+        first = fields[0]
+        if first.startswith('p') and first[1:].isdigit() and len(fields) == 2 and fields[1].startswith('c'):
+            malformed |= bool(owner) and not had_cwd
+            owner = f'{fields[1][1:]}({first[1:]})'
+            had_cwd = False
+        elif owner and first.startswith('f') and len(fields) <= 2 and (len(fields) == 1 or fields[1].startswith('n')):
+            name = fields[1][1:] if len(fields) == 2 else ''
+            if name.startswith('/'):
+                paths.setdefault(real(name), set()).add(owner)
+                had_cwd |= first == 'fcwd'
+            elif first == 'fcwd':
+                malformed = True
+        else:
+            malformed = True
+    if r.err.strip():
+        return ProcEvidence('incomplete', paths, f'lsof reported: {r.err.strip()[:200]}')
+    if malformed or not had_cwd:
+        return ProcEvidence('incomplete', paths, 'lsof did not return a complete process listing')
     return ProcEvidence('ok', paths)
 
 
@@ -2112,11 +2234,11 @@ def git_facts(path, cfg):
     # A repository whose .git folder other worktrees depend on.
     f['dependents'] = []
     if f['standalone']:
-        r = git(path, 'worktree', 'list', '--porcelain', '-z', timeout=20)
-        if r.ok and not git_complaint(r):
-            f['dependents'] = [e['worktree'] for e in parse_worktree_list(r.out)[1:]]
+        entries, detail = read_worktree_list(path)
+        if entries:
+            f['dependents'] = [e['worktree'] for e in entries[1:]]
         else:
-            unknown.append('worktree list' + _said(r))
+            unknown.append('worktree list' + detail)
 
     stamps = []
     for x in [path] + [os.path.join(gitdir, n) for n in ('index', 'HEAD', 'logs/HEAD')]:
@@ -2276,6 +2398,8 @@ REDACTED_TEXT = {
     'timeout': 'Not fully checked before the time limit.',
     'proc-check': 'Running programs could not be fully checked.',
     'owners-incomplete': 'Chat records could not all be read.',
+    'discovery-incomplete': 'Working copies could not all be checked.',
+    'protected-path': 'This copy overlaps a path protected by settings.',
     'git-missing': 'Git data is missing or damaged.',
     'unknown': 'Some git checks failed.',
     'protected-main': 'This is a main checkout.',
@@ -2320,6 +2444,13 @@ def blockers_for(row, cfg):
     if cfg.owner_problems:
         out.append(_b('owners-incomplete', 'Some chat records exist but could not be read, '
                                            'so an active chat could be missed.'))
+    if cfg.discovery_incomplete:
+        out.append(_b('discovery-incomplete', 'Working-copy discovery was incomplete; a dependent copy may be missing.'))
+    affected = [row['path']]
+    if f.get('worktree') and f.get('gitdir'):
+        affected.append(f['gitdir'])  # Git also removes this worktree's private metadata.
+    if any(inside(path, p) or inside(p, path) for path in affected for p in cfg.protected_paths):
+        out.append(_b('protected-path', 'This copy or its Git metadata overlaps a path in protected_paths.'))
     if not f.get('ok'):
         out.append(_b('git-missing', 'Git metadata is missing or damaged, so its contents cannot be checked.'))
         return out
@@ -3614,20 +3745,35 @@ def prune_outputs(out, now, keep_days=OUTPUT_KEEP_DAYS):
             continue
 
 
-def machine_inventory(cfg, plan):
-    """The copies and repositories on this computer right now, joined with the plan's.
+def machine_inventory(cfg, plan, owners=None):
+    """Combine current discovery with earlier locations from the plan.
 
-    A plan lists what one scan saw and is not trusted to be complete: a plan trimmed to one copy
-    must not hide a project that borrows that copy's objects, or a remote that lives inside
-    another copy. Returns (copy paths, common git folders), or None when the search did not
-    finish."""
-    owners = load_owners(cfg)
-    found, _leftovers, commons = discover(cfg, sorted({o['cwd'] for o in owners if o['cwd']}))
+    Earlier locations add coverage. The plan cannot hide currently discovered
+    borrowers. An unreadable worktree list or incomplete search blocks removal.
+    """
+    if owners is None:
+        owners = load_owners(cfg)
+    plan_paths = {c['path'] for c in plan['copies']}
+    known = {o['cwd'] for o in owners if o['cwd']} | plan_paths
+    found, _leftovers, commons = discover(cfg, sorted(known))
+    plan_commons = plan.get('commons') if isinstance(plan.get('commons'), list) else []
+    older = {real(c) for c in plan_commons if isinstance(c, str)}
+    for common in sorted(older - commons):
+        if discovery_stat(common, cfg):
+            add_worktree_list(cfg, common, lambda p: found.setdefault(real(p), classify_kind(real(p), cfg)))
     if cfg.discovery_incomplete:
         return None
-    plan_commons = plan.get('commons') if isinstance(plan.get('commons'), list) else []
-    return (sorted({c['path'] for c in plan['copies']} | set(found)),
-            sorted({real(c) for c in commons} | {real(c) for c in plan_commons if isinstance(c, str)}))
+    return sorted(plan_paths | set(found)), sorted(commons | older)
+
+
+def check_current_policy(cfg):
+    try:
+        protected, caches = cfg.read_policy()
+    except OutputError as e:
+        return str(e)
+    if protected != cfg.protected_paths or caches != cfg.cache_folders:
+        return 'the protection or cache settings changed while checking; review a fresh scan'
+    return None
 
 
 def removal_config(args, settings):
@@ -3750,7 +3896,7 @@ FINGERPRINT_KEYS = ('head', 'branch', 'changed', 'changed_sample', 'ignored', 'i
                     'remote_tips', 'private_objects',
                     'tag_objects', 'private_unpublished', 'dependents', 'unknown', 'unsupported', 'alternates',
                     'lfs', 'submodules', 'risk_inspect', 'risk_filters', 'risk_remote', 'gitdir', 'common',
-                    'foreign_gitdir')
+                    'foreign_gitdir', 'remotes')
 
 
 def fingerprint(f):
@@ -3771,7 +3917,7 @@ def _same_git_identity(f, old):
     return True
 
 
-def recheck_target(entry, plan, cfg):
+def recheck_target(entry, cfg, preview=False):
     """Fresh, per-target evidence. Returns (row, refusal or None, live detail)."""
     path = entry['path']
     if copy_id(path) != entry.get('id'):
@@ -3785,20 +3931,21 @@ def recheck_target(entry, plan, cfg):
         return None, 'the folder at this path was replaced after the scan', ''
     owners = load_owners(cfg)
     procev = process_evidence()
-    plan_paths, commons = cfg.inventory or ([c['path'] for c in plan['copies']], plan.get('commons') or [])
+    plan_paths, commons = cfg.inventory
     cfg.copy_paths = set(plan_paths)
-    others = sorted(set(plan_paths) | cfg.main_checkouts)
+    others = sorted(set(plan_paths) | set(commons) | cfg.main_checkouts)
     # Where a copy sits (agent folder, temp folder, or neither) is decided from this
     # computer's settings, never from the label the plan carries.
     kind = classify_kind(path, cfg)
     row = inspect_one(path, kind, cfg, owners, procev, others, with_size=False)
     f = row['git']
     old = entry.get('git') or {}
-    for k in ('gitdir', 'common', 'head'):
-        if f.get(k) != old.get(k):
-            return row, f'its git {k} changed after the scan', ''
-    if f.get('ok') and not _same_git_identity(f, old):
-        return row, 'its git folder was replaced after the scan', ''
+    if not preview:
+        for k in ('gitdir', 'common', 'head'):
+            if f.get(k) != old.get(k):
+                return row, f'its git {k} changed after the scan', ''
+        if f.get('ok') and not _same_git_identity(f, old):
+            return row, 'its git folder was replaced after the scan', ''
     add_alternate_dependents([row], commons)
     if cfg.github and f.get('slug'):
         every, every_complete = pr_list(f['slug'])
@@ -3812,14 +3959,14 @@ def recheck_target(entry, plan, cfg):
     else:
         row['pr'] = {'state': 'off', 'items': []}
     finish_row(row, cfg)
-    live_ok, live = live_remote_check(row, plan_paths)
-    _after_slow_step('live', row)
     if row['group'] != 'done':
         why = row['why']
         if entry.get('kind') in AGENT_KINDS and kind not in AGENT_KINDS:
             why += (f" (The scan listed it as a {entry.get('kind')} copy, but this command does not place it in "
                     'an agent or temp folder. If the scan was given --temp-root, give remove the same --temp-root.)')
-        return row, why, live
+        return row, why, ''
+    live_ok, live = live_remote_check(row, plan_paths)
+    _after_slow_step('live', row)
     if not live_ok:
         return row, f'the live remote check did not prove the work is published: {live}', live
     return row, None, live
@@ -3832,9 +3979,13 @@ def final_recheck(entry, row, plan, cfg):
     if not same_identity(identity(path), entry.get('identity') or {}):
         return 'the folder at this path was replaced while it was being checked'
     owners = load_owners(cfg)
+    cfg.inventory = machine_inventory(cfg, plan, owners)
+    if cfg.inventory is None:
+        return 'working-copy discovery became incomplete before removal'
+    plan_paths, commons = cfg.inventory
+    cfg.copy_paths = set(plan_paths)
+    others = sorted(set(plan_paths) | {real(c) for c in commons} | cfg.main_checkouts)
     procev = process_evidence()
-    plan_paths, commons = cfg.inventory or ([c['path'] for c in plan['copies']], plan.get('commons') or [])
-    others = sorted(set(plan_paths) | cfg.main_checkouts)
     row2 = inspect_one(path, row.get('kind', ''), cfg, owners, procev, others, with_size=False)
     add_alternate_dependents([row2], commons)
     row2['pr'] = row.get('pr')
@@ -3845,7 +3996,9 @@ def final_recheck(entry, row, plan, cfg):
         return 'it changed while it was being checked (stop the program writing to it and scan again)'
     if row2['group'] != 'done':
         return row2['why']
-    return None
+    if not same_identity(identity(path), entry.get('identity') or {}):
+        return 'the folder at this path was replaced while it was being checked'
+    return check_current_policy(cfg)
 
 
 def remove_one(entry, row, plan, cfg, trash_dir):
@@ -3865,6 +4018,39 @@ def remove_one(entry, row, plan, cfg, trash_dir):
                     **({} if r.ok else {'reason': r.err.strip()[:200]}))
     ok = trash(path, trash_dir)
     return dict(result='moved to Trash' if ok else 'failed', how='Trash')
+
+
+def cmd_preview(args):
+    """Check one discovered working copy without creating files or removing anything."""
+    ACCEPT_UNREADABLE.update(args.accept_unreadable)
+    cfg = Config(home=args.home, roots=args.root or (), temp_roots=args.temp_root, codex_home=args.codex_home,
+                 claude_dir=args.claude_dir, cursor_home=args.cursor_home, recent_days=args.recent_days,
+                 github=not args.no_github, time_limit=args.time_limit, allow_caches=args.allow_caches)
+    if cfg.settings_error:
+        print(f'Refusing: {cfg.settings_error}', file=sys.stderr)
+        return 2
+    path = real(os.path.expanduser(args.path))
+    plan = {'copies': []}
+    cfg.inventory = machine_inventory(cfg, plan)
+    if cfg.inventory is None:
+        for warning in cfg.warnings:
+            print('warning:', warning, file=sys.stderr)
+        print('Held: working-copy discovery was incomplete.', file=sys.stderr)
+        return 1
+    if path not in cfg.inventory[0]:
+        print('Held: the exact path was not discovered as a working copy.', file=sys.stderr)
+        return 1
+    entry = {'path': path, 'id': copy_id(path), 'identity': identity(path)}
+    row, refusal, live = recheck_target(entry, cfg, preview=True)
+    if not refusal:
+        refusal = final_recheck(entry, row, plan, cfg)
+    if refusal:
+        print(f'Held: {path}: {refusal}')
+        return 1
+    how = 'Git worktree removal' if row['git'].get('worktree') else 'move to Trash'
+    print(f'Eligible at this check: {path} ({how}; {live}).')
+    print('No files changed. Use a scan plan and exact user approval before removal.')
+    return 0
 
 
 def cmd_remove(args):
@@ -3907,18 +4093,12 @@ def cmd_remove(args):
         print('Refusing: the cache folders listed in the settings file changed after this scan; scan again, '
               'review the new plan, and remove from that one.', file=sys.stderr)
         return 2
-    # Main checkouts known from the plan's repositories stay protected.
-    for c in plan['copies']:
-        common = (c.get('git') or {}).get('common')
-        if common and os.path.isdir(common):
-            r = git(common, 'worktree', 'list', '--porcelain', '-z', timeout=20)
-            if r.ok:
-                entries = parse_worktree_list(r.out)
-                if entries:
-                    cfg.main_checkouts.add(real(entries[0]['worktree']))
+    if s.get('protected_paths', []) != cfg.protected_paths:
+        print('Refusing: protected_paths changed after this scan; review a new scan.', file=sys.stderr)
+        return 2
     cfg.inventory = machine_inventory(cfg, plan)
     if cfg.inventory is None:
-        print('Refusing: the repositories on this computer could not all be listed before the time limit, so '
+        print('Refusing: the repositories on this computer could not all be listed, so '
               'nothing shows what depends on these copies. Nothing was removed.', file=sys.stderr)
         return 2
     receipt = {'at': time.strftime('%Y-%m-%d %H:%M:%S %Z'), 'plan': str(plan_path), 'plan_id': plan.get('plan_id'),
@@ -3935,15 +4115,20 @@ def cmd_remove(args):
             item.update(result='refused', reason='time limit reached before this copy was checked')
             rc_all = 1
         else:
-            row, refusal, live = recheck_target(entry, plan, cfg)
+            row, refusal, live = recheck_target(entry, cfg)
             if refusal == 'skipped':
                 item.update(result='skipped', reason='Copy no longer exists.')
             elif refusal:
                 item.update(result='refused', group=(row or {}).get('group'), reason=refusal)
                 rc_all = 1
             elif not args.confirm:
-                how = 'git worktree remove' if row['git'].get('worktree') else 'move to Trash'
-                item.update(result='would remove', how=how, live=live)
+                why = final_recheck(entry, row, plan, cfg)
+                if why:
+                    item.update(result='refused', reason=f'final check: {why}')
+                    rc_all = 1
+                else:
+                    how = 'git worktree remove' if row['git'].get('worktree') else 'move to Trash'
+                    item.update(result='would remove', how=how, live=live)
             else:
                 try:
                     item.update(remove_one(entry, row, plan, cfg, args.trash_dir), live=live)
@@ -4014,6 +4199,21 @@ def main(argv=None):
     p.add_argument('--codex-home', help=argparse.SUPPRESS)
     p.add_argument('--claude-dir', help=argparse.SUPPRESS)
     p.add_argument('--cursor-home', help=argparse.SUPPRESS)
+    p = sub.add_parser('preview', help='check one working copy without writing files',
+                       description='Check one discovered copy against current safety and remote evidence.')
+    p.add_argument('path', help='exact working copy path')
+    p.add_argument('--root', action='append', help='extra folder holding original repositories (repeatable)')
+    p.add_argument('--temp-root', action='append', help='temp folder to search for clones (repeatable)')
+    p.add_argument('--recent-days', default=4, type=finite_nonneg)
+    p.add_argument('--time-limit', default=300, type=finite_positive, help='best-effort time budget in seconds')
+    p.add_argument('--no-github', action='store_true', help='skip pull-request lookups')
+    p.add_argument('--allow-caches', action='store_true', help='opt-in: check named rebuildable caches')
+    p.add_argument('--accept-unreadable', action='append', default=[], metavar='NAME',
+                   help='Linux: a program name whose hidden details you accept as not working in these copies')
+    p.add_argument('--home', help=argparse.SUPPRESS)
+    p.add_argument('--codex-home', help=argparse.SUPPRESS)
+    p.add_argument('--claude-dir', help=argparse.SUPPRESS)
+    p.add_argument('--cursor-home', help=argparse.SUPPRESS)
     p = sub.add_parser('remove', help='remove approved copies from one scan plan. ' + QUIESCENT_HELP,
                        description=QUIESCENT_HELP)
     p.add_argument('--plan', required=True, help='the scan plan file (scan-*.json) the ids come from')
@@ -4043,7 +4243,7 @@ def main(argv=None):
     if shutil.which('git') is None:
         print('git is required.', file=sys.stderr)
         return 2
-    return {'scan': cmd_scan, 'remove': cmd_remove}[args.cmd](args)
+    return {'scan': cmd_scan, 'preview': cmd_preview, 'remove': cmd_remove}[args.cmd](args)
 
 
 if __name__ == '__main__':

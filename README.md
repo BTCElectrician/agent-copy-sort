@@ -145,6 +145,27 @@ reclaimable bytes: copies of one project can share storage, so the page says
 one dot each, from a small private history file (numbers only, at most 400
 scans, `--no-history` turns it off); nothing is assumed between them.
 
+## Check one copy before closing a task
+
+```bash
+python3 scripts/agent_copy_sort.py preview "/absolute/path/to/copy"
+```
+
+This checks one discovered copy against current activity, dependencies and
+the live remote. It leaves plans, reports, scan history and earlier output
+alone. Use a scan plan and the user's exact approval for any removal.
+
+Keep service workspaces, scheduled-job folders and evidence by listing them
+under `protected_paths` in `~/.config/agent-copy-sort/settings.json`:
+
+```json
+{"protected_paths": ["~/work/retained", "/srv/project/runtime/data"]}
+```
+
+A copy overlapping one of those paths stays, including through symlinks. An
+unreadable discovery or incomplete process check stops removal. See the
+[skill instructions](SKILL.md#keep-paths-you-still-need) for details.
+
 ## How it sorts
 
 | Group | What it means | What to do |
@@ -286,7 +307,7 @@ copy. A plan made under a different home folder is refused: scan again.
 | `Running programs could not be fully checked` and no copy is finished | Some of your own programs hide their details, so it cannot rule out that one is working in a copy. | On Linux, name the ones you accept with `--accept-unreadable NAME`. |
 | `Not fully checked before the time limit; run the scan again.` | The time budget ran out before every copy was checked. | Scan again with a larger `--time-limit`. |
 | `Refusing: ... can be read by other users` | The output folder is not private. | Use a new folder, or let it use the default. |
-| `Refusing: the settings file ... only you can change` | The settings file can be changed by other users, or is not a plain file. | `chmod 600` it. |
+| `Refusing: ... settings.json ... can be changed by other users` | The settings file is writable by other users. | Use an owner-writable regular file, for example `chmod 600`. |
 | `Refusing: the cache folders listed in the settings file changed after this scan` | The list of your own throwaway folders changed between scan and remove. | Scan again and remove from the new plan. |
 | `remove` refuses a copy you approved | Something changed since the scan: a new file, a new commit, a program working there, or the remote no longer has the work. | Scan again and look at the new reason. |
 | `remove` says `this command does not place it in an agent or temp folder` | The scan was given `--temp-root` and `remove` was not. | Give `remove` the same `--temp-root`. |
