@@ -4100,7 +4100,9 @@ def cmd_remove(args):
     if cfg.inventory is None:
         print('Refusing: the repositories on this computer could not all be listed, so '
               'nothing shows what depends on these copies. Nothing was removed.', file=sys.stderr)
-        return 2
+        # A newly detected discovery gap is a safety refusal, like an unreadable
+        # dependency of a target. Keep the existing exit status for a timed-out inventory.
+        return 2 if cfg.budget.expired() else 1
     receipt = {'at': time.strftime('%Y-%m-%d %H:%M:%S %Z'), 'plan': str(plan_path), 'plan_id': plan.get('plan_id'),
                'confirmed': bool(args.confirm), 'allow_caches': bool(args.allow_caches),
                'settings': cfg.settings(),

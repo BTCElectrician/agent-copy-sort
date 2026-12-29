@@ -547,7 +547,7 @@ class CloseoutPreviewTest(Base):
             self.assertEqual(rc, 1, out)
             self.assertIn('discovery was incomplete', out)
             rc, out = self.remove_inprocess(row['id'])
-            self.assertEqual(rc, 2, out)
+            self.assertEqual(rc, 1, out)
             self.assertIn('could not all be listed', out)
         self.assertTrue(wt.exists())
 
