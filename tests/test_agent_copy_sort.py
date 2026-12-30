@@ -296,6 +296,73 @@ class SortingTest(Base):
 
 
 class DiscoveryTest(Base):
+    def test_temp_discovery_ignores_only_native_proven_empty_system_entry(self):
+        from types import SimpleNamespace
+
+        self.worktree('candidate')
+        suspect = self.tmproot / 'opaque'
+        suspect.mkdir()
+        real_iterdir = Path.iterdir
+        real_lstat = Path.lstat
+        current = dict(st_dev=1, st_ino=42, st_uid=0, st_mode=stat.S_IFDIR,
+                       st_ctime_ns=1, st_mtime_ns=1)
+
+        for label, attributes, mutation, expected in (
+            ('empty', (1, 42, 0, 0), {}, 'done'),
+            ('nonempty', (1, 42, 1, 0), {}, 'decide'),
+            ('mount', (1, 42, 0, 1), {}, 'decide'),
+            ('unsupported', None, {}, 'decide'),
+            ('swapped-during-query', (1, 999, 0, 0), {}, 'decide'),
+            ('replaced', (1, 42, 0, 0), {'st_ino': 43}, 'decide'),
+            ('created-entry', (1, 42, 0, 0), {'st_ctime_ns': 2}, 'decide'),
+            ('user-owned', (1, 42, 0, 0), {'opening_uid': 501}, 'decide'),
+        ):
+            with self.subTest(label=label):
+                first = dict(current, st_uid=mutation.get('opening_uid', 0))
+                last = dict(first, **{k: v for k, v in mutation.items() if k != 'opening_uid'})
+                queried = False
+
+                def metadata(path):
+                    return SimpleNamespace(**(last if queried else first)) if path == suspect else real_lstat(path)
+
+                def native_attributes(path):
+                    nonlocal queried
+                    self.assertEqual(path, suspect)
+                    queried = True
+                    return attributes
+
+                def permission_limited_list(path):
+                    if path == suspect and not (queried and mutation):
+                        raise PermissionError(13, 'permission denied')
+                    return real_iterdir(path)
+
+                real_access = os.access
+                with mock.patch.object(Path, 'lstat', metadata), \
+                        mock.patch.object(Path, 'iterdir', permission_limited_list), \
+                        mock.patch.object(acs.sys, 'platform', 'darwin'), \
+                        mock.patch.object(acs.os, 'access',
+                                          lambda path, *a: False if path == suspect else real_access(path, *a)), \
+                        mock.patch.object(acs.os, 'getuid', return_value=501), \
+                        mock.patch.object(acs.os, 'geteuid', return_value=501), \
+                        mock.patch.object(acs, 'mac_directory_attributes', side_effect=native_attributes), \
+                        mock.patch.object(acs, 'process_evidence', return_value=acs.ProcEvidence('ok')):
+                    cfg = acs.Config(home=self.home, temp_roots=[self.tmproot], github=False)
+                    report = acs.do_scan(cfg)
+                candidate = next(row for row in report['copies'] if row['name'] == 'candidate')
+                self.assertEqual(candidate['group'], expected, candidate['why'])
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires the macOS directory metadata interface')
+    def test_native_directory_metadata_counts_files_and_does_not_follow_aliases(self):
+        directory = self.tmproot / 'native'
+        directory.mkdir()
+        info = directory.stat()
+        self.assertEqual(acs.mac_directory_attributes(directory), (info.st_dev, info.st_ino, 0, 0))
+        (directory / '.hidden').touch()
+        self.assertEqual(acs.mac_directory_attributes(directory), (info.st_dev, info.st_ino, 1, 0))
+        alias = self.tmproot / 'alias'
+        alias.symlink_to(directory)
+        self.assertIsNone(acs.mac_directory_attributes(alias))
+
     def test_temp_clone_found_and_clean_clone_finished_and_trashed(self):
         clone = self.clone(self.tmproot / 'job')
         row = self.scan()['proj']

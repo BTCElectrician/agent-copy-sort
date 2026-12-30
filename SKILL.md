@@ -80,7 +80,10 @@ only scans run with the same folders and settings. `--no-history` neither
 reads nor writes it. The shareable page never includes it. It needs `git`; `gh`, `lsof` and `tmutil` are
 used when present. With `gh`, it asks GitHub about pull requests
 (`--no-github` turns that off). The page lists where it looked and what it
-could not check. An incomplete discovery or process listing keeps copies out of "finished".
+could not check. An incomplete discovery or process listing keeps copies out of "finished". On macOS, a root-owned unreadable
+directory directly under a temp search root can be skipped only when native
+filesystem metadata proves it is empty, is not a mount, and has kept the same
+identity during the check. Nonempty or uncertain directories still hold.
 
 Where it looks: `.claude/worktrees` under `~/Desktop`, `~/code`, `~/Projects`,
 `~/src`, `~/dev` and every `--root`; every worktree of each repository found

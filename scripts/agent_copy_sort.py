@@ -48,6 +48,7 @@ import base64
 import bisect
 import contextlib
 import csv
+import ctypes
 import errno
 import hashlib
 import html
@@ -60,6 +61,7 @@ import secrets
 import shutil
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -614,6 +616,65 @@ def discovery_dirs(path, cfg, optional=False, hidden=True):
     return dirs
 
 
+def mac_directory_attributes(path):
+    """Return device, file ID, entry count and mount flags from one metadata read."""
+    if sys.platform != 'darwin':
+        return None
+
+    class AttrList(ctypes.Structure):
+        # macOS <sys/attr.h>: five attribute groups.
+        _fields_ = [('count', ctypes.c_uint16), ('reserved', ctypes.c_uint16),
+                    ('groups', ctypes.c_uint32 * 5)]
+
+    try:
+        query = ctypes.CDLL(None).getattrlist
+    except (AttributeError, OSError):
+        return None
+    query.argtypes = (ctypes.c_char_p, ctypes.POINTER(AttrList), ctypes.c_void_p,
+                      ctypes.c_size_t, ctypes.c_ulong)
+    query.restype = ctypes.c_int
+    # ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_DEVID | ATTR_CMN_FILEID,
+    # then ATTR_DIR_ENTRYCOUNT | ATTR_DIR_MOUNTSTATUS.
+    common = 0x82000002
+    attrs = AttrList(5, 0, (ctypes.c_uint32 * 5)(common, 0, 0x6, 0, 0))
+    result = (ctypes.c_uint32 * 11)()
+    # FSOPT_NOFOLLOW_ANY: absence of support is a hold, never permission to follow links.
+    if query(os.fsencode(path), ctypes.byref(attrs), result, ctypes.sizeof(result), 0x800) != 0:
+        return None
+    if list(result[:6]) != [ctypes.sizeof(result), common, 0, 0x6, 0, 0]:
+        return None
+    # Attribute values are packed to 4-byte boundaries, including the file ID.
+    return struct.unpack_from('=IQII', result, 24)
+
+
+def proven_empty_system_temp(path, cfg):
+    """Check metadata only for an unreadable root-owned direct temp entry."""
+    if sys.platform != 'darwin' or os.getuid() == 0 or os.getuid() != os.geteuid():
+        return False
+    try:
+        before = path.lstat()
+        if before.st_uid != 0 or not stat.S_ISDIR(before.st_mode) or os.access(path, os.R_OK | os.X_OK):
+            return False
+    except OSError:
+        return False
+    attrs = mac_directory_attributes(path)
+    if attrs is None:
+        return False
+    changed = f'{path} changed while checking its directory metadata; discovery is incomplete.'
+    try:
+        after = path.lstat()
+    except OSError:
+        discovery_problem(cfg, changed)
+        return False
+    if attrs[:2] != (before.st_dev, before.st_ino) or not os.path.samestat(before, after) or (
+        before.st_uid, before.st_mode, before.st_ctime_ns, before.st_mtime_ns
+    ) != (after.st_uid, after.st_mode, after.st_ctime_ns, after.st_mtime_ns):
+        discovery_problem(cfg, changed)
+        return False
+    return attrs[2:] == (0, 0)
+
+
+
 def repository_marker(path, cfg):
     st = discovery_stat(Path(path) / '.git', cfg, follow=False)
     if st is None:
@@ -773,6 +834,10 @@ def discover(cfg, owner_cwds):
                 continue
             if top.is_symlink():
                 skipped_links.append(str(top))
+                continue
+            # An inaccessible directory is generally unknown. A fresh native
+            # zero-entry, non-mount result proves this system entry contains no repository.
+            if proven_empty_system_temp(top, cfg):
                 continue
             if repository_marker(top, cfg):
                 add(top)
